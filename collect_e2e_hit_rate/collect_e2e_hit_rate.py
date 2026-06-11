@@ -27,10 +27,10 @@ def parse_metrics(text: str):
     external = defaultdict(lambda: {"queries": 0, "hits": 0})
 
     patterns = {
-        "prefix_queries": re.compile(r'vllm:prefix_cache_queries_total\{engine="([^"]+)"[^}]*\}\s+([\d\.]+)'),
-        "prefix_hits": re.compile(r'vllm:prefix_cache_hits_total\{engine="([^"]+)"[^}]*\}\s+([\d\.]+)'),
-        "ext_queries": re.compile(r'vllm:external_prefix_cache_queries_total\{engine="([^"]+)"[^}]*\}\s+([\d\.]+)'),
-        "ext_hits": re.compile(r'vllm:external_prefix_cache_hits_total\{engine="([^"]+)"[^}]*\}\s+([\d\.]+)'),
+        "prefix_queries": re.compile(r'vllm:prefix_cache_queries_total\{engine="([^"]+)"[^}]*\}\s+([-\d\.eE\+]+)'),
+        "prefix_hits": re.compile(r'vllm:prefix_cache_hits_total\{engine="([^"]+)"[^}]*\}\s+([-\d\.eE\+]+)'),
+        "ext_queries": re.compile(r'vllm:external_prefix_cache_queries_total\{engine="([^"]+)"[^}]*\}\s+([-\d\.eE\+]+)'),
+        "ext_hits": re.compile(r'vllm:external_prefix_cache_hits_total\{engine="([^"]+)"[^}]*\}\s+([-\d\.eE\+]+)'),
     }
 
     for line in text.splitlines():
