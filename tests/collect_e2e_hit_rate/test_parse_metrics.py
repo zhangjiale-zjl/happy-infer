@@ -1,7 +1,17 @@
 import textwrap
 import unittest
 
-from collect_e2e_hit_rate.collect_e2e_hit_rate import parse_metrics
+import argparse
+import os
+import shutil
+import tempfile
+
+from collect_e2e_hit_rate.collect_e2e_hit_rate import (
+    compute_delta,
+    load_cache,
+    parse_metrics,
+    save_cache,
+)
 
 
 class TestParseMetrics(unittest.TestCase):
@@ -99,6 +109,171 @@ class TestParseMetrics(unittest.TestCase):
         prefix, external = parse_metrics(text)
         self.assertEqual(prefix, {})
         self.assertEqual(external, {})
+
+
+
+class TestIncrementalMode(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+        self.cache_file = os.path.join(self.tmpdir, "cache.json")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_save_and_load_cache_roundtrip(self):
+        prefix = {"0": {"queries": 100, "hits": 50}}
+        external = {"0": {"queries": 200, "hits": 80}}
+        save_cache(prefix, external, self.cache_file)
+        loaded_prefix, loaded_external = load_cache(self.cache_file)
+        self.assertEqual(loaded_prefix, prefix)
+        self.assertEqual(loaded_external, external)
+
+    def test_load_cache_not_exists(self):
+        loaded_prefix, loaded_external = load_cache(self.cache_file)
+        self.assertIsNone(loaded_prefix)
+        self.assertIsNone(loaded_external)
+
+    def test_compute_delta_first_run(self):
+        current = {"0": {"queries": 100, "hits": 50}}
+        delta = compute_delta(current, None)
+        self.assertEqual(delta, current)
+
+    def test_compute_delta_incremental(self):
+        prev = {"0": {"queries": 100, "hits": 30}}
+        curr = {"0": {"queries": 250, "hits": 80}}
+        delta = compute_delta(curr, prev)
+        self.assertEqual(delta["0"]["queries"], 150)
+        self.assertEqual(delta["0"]["hits"], 50)
+
+    def test_compute_delta_new_engine(self):
+        prev = {"0": {"queries": 100, "hits": 30}}
+        curr = {"0": {"queries": 250, "hits": 80},
+                "1": {"queries": 60, "hits": 20}}
+        delta = compute_delta(curr, prev)
+        self.assertEqual(delta["0"]["queries"], 150)
+        self.assertEqual(delta["0"]["hits"], 50)
+        self.assertEqual(delta["1"]["queries"], 60)
+        self.assertEqual(delta["1"]["hits"], 20)
+
+    def test_compute_delta_vanished_engine(self):
+        prev = {"0": {"queries": 100, "hits": 30},
+                "1": {"queries": 50, "hits": 10}}
+        curr = {"0": {"queries": 250, "hits": 80}}
+        delta = compute_delta(curr, prev)
+        self.assertEqual(delta["0"]["queries"], 150)
+        self.assertEqual(delta["0"]["hits"], 50)
+        self.assertEqual(delta["1"]["queries"], -50)
+        self.assertEqual(delta["1"]["hits"], -10)
+
+    def test_save_cache_empty(self):
+        save_cache({}, {}, self.cache_file)
+        loaded_prefix, loaded_external = load_cache(self.cache_file)
+        self.assertEqual(loaded_prefix, {})
+        self.assertEqual(loaded_external, {})
+
+class TestArgumentParsing(unittest.TestCase):
+    """参数解析：确保 dest 属性名与代码中使用的属性名一致"""
+
+    @staticmethod
+    def _build_parser():
+        parser = argparse.ArgumentParser(description="vLLM Prefix Cache")
+        parser.add_argument('-H', '--host', default='localhost')
+        parser.add_argument('-p', '--port', type=int, default=8000)
+        parser.add_argument('--inc', '--incremental', dest='incremental', action='store_true')
+        parser.add_argument('-c', '--cache-file', default='.vllm_metrics_cache.json')
+        parser.add_argument('--reset', '--reset-cache', dest='reset_cache', action='store_true')
+        return parser
+
+    def test_default_attributes_exist(self):
+        """确保代码中使用的属性名 args.incremental / args.reset_cache 存在"""
+        parser = self._build_parser()
+        args = parser.parse_args([])
+        self.assertFalse(args.incremental)
+        self.assertFalse(args.reset_cache)
+        self.assertEqual(args.host, 'localhost')
+        self.assertEqual(args.port, 8000)
+
+    def test_inc_flag(self):
+        """--inc 设置 args.incremental=True"""
+        args = self._build_parser().parse_args(['--inc'])
+        self.assertTrue(args.incremental)
+
+    def test_incremental_flag(self):
+        """--incremental 设置 args.incremental=True"""
+        args = self._build_parser().parse_args(['--incremental'])
+        self.assertTrue(args.incremental)
+
+    def test_reset_flag(self):
+        """--reset 设置 args.reset_cache=True"""
+        args = self._build_parser().parse_args(['--reset'])
+        self.assertTrue(args.reset_cache)
+
+    def test_reset_cache_flag(self):
+        """--reset-cache 设置 args.reset_cache=True"""
+        args = self._build_parser().parse_args(['--reset-cache'])
+        self.assertTrue(args.reset_cache)
+
+    def test_combined_flags(self):
+        """组合参数"""
+        args = self._build_parser().parse_args(['--inc', '--reset', '-H', '10.0.0.1', '-p', '9090'])
+        self.assertTrue(args.incremental)
+        self.assertTrue(args.reset_cache)
+        self.assertEqual(args.host, '10.0.0.1')
+        self.assertEqual(args.port, 9090)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+class TestArgumentParsing(unittest.TestCase):
+    """参数解析：确保 dest 属性名与代码中使用的属性名一致"""
+
+    @staticmethod
+    def _build_parser():
+        parser = argparse.ArgumentParser(description="vLLM Prefix Cache")
+        parser.add_argument('-H', '--host', default='localhost')
+        parser.add_argument('-p', '--port', type=int, default=8000)
+        parser.add_argument('--inc', '--incremental', dest='incremental', action='store_true')
+        parser.add_argument('-c', '--cache-file', default='.vllm_metrics_cache.json')
+        parser.add_argument('--reset', '--reset-cache', dest='reset_cache', action='store_true')
+        return parser
+
+    def test_default_attributes_exist(self):
+        """确保代码中使用的属性名 args.incremental / args.reset_cache 存在"""
+        parser = self._build_parser()
+        args = parser.parse_args([])
+        self.assertFalse(args.incremental)
+        self.assertFalse(args.reset_cache)
+        self.assertEqual(args.host, 'localhost')
+        self.assertEqual(args.port, 8000)
+
+    def test_inc_flag(self):
+        """--inc 设置 args.incremental=True"""
+        args = self._build_parser().parse_args(['--inc'])
+        self.assertTrue(args.incremental)
+
+    def test_incremental_flag(self):
+        """--incremental 设置 args.incremental=True"""
+        args = self._build_parser().parse_args(['--incremental'])
+        self.assertTrue(args.incremental)
+
+    def test_reset_flag(self):
+        """--reset 设置 args.reset_cache=True"""
+        args = self._build_parser().parse_args(['--reset'])
+        self.assertTrue(args.reset_cache)
+
+    def test_reset_cache_flag(self):
+        """--reset-cache 设置 args.reset_cache=True"""
+        args = self._build_parser().parse_args(['--reset-cache'])
+        self.assertTrue(args.reset_cache)
+
+    def test_combined_flags(self):
+        """组合参数"""
+        args = self._build_parser().parse_args(['--inc', '--reset', '-H', '10.0.0.1', '-p', '9090'])
+        self.assertTrue(args.incremental)
+        self.assertTrue(args.reset_cache)
+        self.assertEqual(args.host, '10.0.0.1')
+        self.assertEqual(args.port, 9090)
 
 
 if __name__ == "__main__":

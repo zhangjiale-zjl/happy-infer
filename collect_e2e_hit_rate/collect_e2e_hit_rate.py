@@ -159,9 +159,9 @@ def merge_and_print(prefix, external, title_prefix=""):
 
 def main():
     parser = argparse.ArgumentParser(description="vLLM Prefix Cache 命中率统计（支持增量模式）")
-    parser.add_argument('-h', '--host', default='localhost', help='vLLM 服务地址，默认 localhost')
+    parser.add_argument('-H', '--host', default='localhost', help='vLLM 服务地址，默认 localhost')
     parser.add_argument('-p', '--port', type=int, default=8000, help='vLLM 服务端口，默认 8000')
-    parser.add_argument('--inc', '--incremental', action='store_true', help='增量模式：与上次运行结果做差，计算本次 benchmark 的命中率')
+    parser.add_argument('--inc', '--incremental', dest='incremental', action='store_true', help='增量模式：与上次运行结果做差，计算本次 benchmark 的命中率')
     parser.add_argument('-c', '--cache-file', default='.vllm_metrics_cache.json', help='增量模式下缓存文件路径，默认 .vllm_metrics_cache.json')
     parser.add_argument('--reset', '--reset-cache', dest='reset_cache', action='store_true', help='重置缓存（仅增量模式有效）')
     args = parser.parse_args()
