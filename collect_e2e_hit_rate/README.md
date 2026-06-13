@@ -28,16 +28,16 @@
 
 ```bash
 # 累积模式（单次统计，不保存状态）
-python cache_hit_rate.py -h localhost -p 8000
+python cache_hit_rate.py -H localhost -p 8000
 
 # 增量模式（首次运行会建立基线，第二次开始计算增量）
-python cache_hit_rate.py -h localhost -p 8000 --incremental
+python cache_hit_rate.py -H localhost -p 8000 --incremental
 
 # 增量模式并指定缓存文件
-python cache_hit_rate.py -h 192.168.1.100 -p 8080 --inc -c my_cache.json
+python cache_hit_rate.py -H 192.168.1.100 -p 8080 --inc -c my_cache.json
 
 # 重置缓存（清除已有基线，重新开始）
-python cache_hit_rate.py -h localhost -p 8000 --incremental --reset
+python cache_hit_rate.py -H localhost -p 8000 --incremental --reset
 ```
 
 ### 参数说明

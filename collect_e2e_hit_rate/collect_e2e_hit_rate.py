@@ -4,16 +4,16 @@
 增量模式会缓存上次的 metrics，计算两次之间的差值，得到本次 benchmark 的真实命中率。
 用法:
     # 单次累积统计（默认，不保存状态）
-    python cache_hit_rate.py -h localhost -p 8000
+    python cache_hit_rate.py -H localhost -p 8000
 
     # 增量模式：自动保存/读取缓存文件，计算本次增量
-    python cache_hit_rate.py -h localhost -p 8000 --inc
+    python cache_hit_rate.py -H localhost -p 8000 --inc
 
     # 增量模式并指定缓存文件路径
-    python cache_hit_rate.py -h localhost -p 8000 --inc -c my_cache.json
+    python cache_hit_rate.py -H localhost -p 8000 --inc -c my_cache.json
 
     # 重置缓存（下次运行从零开始）
-    python cache_hit_rate.py -h localhost -p 8000 --inc --reset
+    python cache_hit_rate.py -H localhost -p 8000 --inc --reset
 """
 
 import argparse
