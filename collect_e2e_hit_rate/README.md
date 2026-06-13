@@ -2,46 +2,61 @@
 
 ## 背景与痛点
 
-vLLM 在多 DP（数据并行）部署时，每个 DP 组独立输出日志，无法直观获得整体命中率（Prefix Cache + External Prefix Cache 合并后的端到端命中率）。本脚本通过聚合所有 DP 组（Engine0..N）的 `/metrics` 指标，一键计算加权总命中率。
+- **多 DP 组日志分散**：vLLM 在多数据并行（DP > 1）部署时，每个 DP 组（Engine）独立输出日志和 `/metrics` 指标，无法直接聚合得到**端到端的整体命中率**（Prefix Cache + External Prefix Cache 合并后的真实效果）。
+- **累积值无法反映单次 benchmark 效果**：连续运行多个 benchmark 时，vLLM 进程不重启，KV cache 会持续累积。直接从 `/metrics` 读取的是从进程启动到当前的总累积值，无法获得**单次 benchmark 期间的真实命中率**。
+- **手动计算繁琐**：若手动收集每个 Engine 的指标再计算差值，操作复杂且容易出错，尤其在多次测试需要对比时效率低下。
+- **缺乏自动化工具**：现有 vLLM 生态缺少一个轻量脚本，能同时解决多 DP 聚合和增量统计的需求。
 
 ## 适用场景
 
-- 多 DP 组 vLLM 服务
-- 需要快速评估前缀缓存整体收益
-- 自动化测试或监控集成
+- 多 DP 组 vLLM 服务（需要合并统计端到端命中率）
+- 连续运行多个 benchmark，vLLM 进程保持运行（需要每次 benchmark 的独立命中率）
+- 自动化测试流水线中集成监控
 
 ## 脚本功能
 
-1. 请求 vLLM 的 `/metrics` 端点
-2. 提取所有 Engine 的 `prefix_cache_queries_total`、`prefix_cache_hits_total`、`external_prefix_cache_queries_total`、`external_prefix_cache_hits_total` 指标
-3. 输出三个维度：
-   - **Prefix Cache** 命中率
-   - **External Prefix Cache** 命中率
-   - **End-to-End Combined Cache** 命中率
+1. 请求 vLLM 的 `/metrics` 端点，自动聚合所有 DP 组（Engine0..N）的指标
+2. 支持两种模式：
+   - **累积模式**（默认）：直接输出从 vLLM 启动到此刻的累积命中率
+   - **增量模式**（`--incremental`）：与上次运行结果做差，输出本次 benchmark 的真实命中率，并自动缓存当前 metrics
+3. 输出三个维度：Prefix Cache、External Prefix Cache、端到端合并命中率（计算公式：总命中 = 本地命中 + 外部命中，总查询 = 本地查询次数）
+4. 缓存文件可自定义路径，支持重置缓存
 
 ## 使用方法
 
 ### 基本命令
 
 ```bash
-# 默认 localhost:8000
-python collect_e2e_hit_rate.py
+# 累积模式（单次统计，不保存状态）
+python cache_hit_rate.py -H localhost -p 8000
 
-# 指定地址和端口
-python collect_e2e_hit_rate.py --host 192.168.1.100 --port 8080
+# 增量模式（首次运行会建立基线，第二次开始计算增量）
+python cache_hit_rate.py -H localhost -p 8000 --incremental
+
+# 增量模式并指定缓存文件
+python cache_hit_rate.py -H 192.168.1.100 -p 8080 --inc -c my_cache.json
+
+# 重置缓存（清除已有基线，重新开始）
+python cache_hit_rate.py -H localhost -p 8000 --incremental --reset
 ```
 
 ### 参数说明
 
-| 参数     | 默认值      | 说明          |
-| -------- | ----------- | ------------- |
-| `--host` | `localhost` | vLLM 服务地址 |
-| `--port` | `8000`      | 服务端口      |
+| 短选项       | 长选项             | 类型   | 默认值                        | 说明                                                  |
+| --------- | --------------- | ---- | -------------------------- | --------------------------------------------------- |
+| `-h`      | `--host`        | str  | `localhost`                | vLLM 服务地址（**注意**：`-h` 已覆盖默认的帮助选项，请使用 `--help` 查看帮助） |
+| `-p`      | `--port`        | int  | `8000`                     | vLLM 服务端口                                           |
+| `--inc`   | `--incremental` | flag | `False`                    | 启用增量模式（需要缓存文件）                                      |
+| `-c`      | `--cache-file`  | str  | `.vllm_metrics_cache.json` | 增量模式下缓存文件路径                                         |
+| `--reset` | `--reset-cache` | flag | `False`                    | 重置缓存，将当前 metrics 保存为基线                              |
 
 ## 输出示例
 
+### 首次运行（增量模式，无缓存）
+
 ```text
 正在从 http://localhost:8000/metrics 获取数据...
+未找到缓存文件，将当前 metrics 保存为基线。下次运行将计算增量。
 
 ========== Prefix Cache ==========
   Engine0: queries=256096, hits=50048, hit_rate=19.54%
@@ -60,19 +75,50 @@ python collect_e2e_hit_rate.py --host 192.168.1.100 --port 8080
   Total: prefix_queries=512192, total_hits=429772, hit_rate=83.92%
 ```
 
+### 第二次运行（增量模式，有缓存）
+
+```text
+正在从 http://localhost:8000/metrics 获取数据...
+
+========== 本次 benchmark 增量统计 ==========
+
+Prefix Cache (增量):
+  Engine0: queries=10000, hits=2000, hit_rate=20.00%
+  Engine1: queries=10000, hits=2000, hit_rate=20.00%
+  Total: queries=20000, hits=4000, hit_rate=20.00%
+
+External Prefix Cache (增量):
+  Engine0: queries=8000, hits=6400, hit_rate=80.00%
+  Engine1: queries=8000, hits=6400, hit_rate=80.00%
+  Total: queries=16000, hits=12800, hit_rate=80.00%
+
+(增量) End-to-End Combined Cache:
+# 计算公式: (prefix_hits + external_hits) / prefix_queries
+  Engine0: prefix_queries=10000, total_hits=8400, hit_rate=84.00%
+  Engine1: prefix_queries=10000, total_hits=8400, hit_rate=84.00%
+  Total: prefix_queries=20000, total_hits=16800, hit_rate=84.00%
+
+========== 累积值（自 vLLM 启动以来） ==========
+  ...（与首次运行类似，但数值已增加）
+
+已更新缓存到 .vllm_metrics_cache.json，下次运行将继续增量
+```
+
 ### 输出字段解释
 
-- **EngineX**：对应 vLLM 进程中的 DP 组 ID（指标中的 `engine="X"`）
-- **queries**：该 Engine 累计缓存查询次数（包括所有请求的前缀匹配尝试）
-- **hits**：命中次数（成功复用缓存）
-- **hit_rate**：命中率 = hits / queries × 100%
+- **EngineX**：DP 组 ID
+- **queries**：该 Engine 的累计查询次数（增量模式下为本次新增的查询数）
+- **hits**：命中次数（增量模式下为本次新增的命中数）
+- **hit_rate** = hits / queries × 100%
 - **End-to-End 中 total_hits** = prefix_hits + external_hits
 - **End-to-End 中 prefix_queries** 即总查询次数（不重复加 external_queries）
 
 ## 注意事项
 
 - ✅ 仅适用于 **vLLM**（指标名固定为 `vllm:prefix_cache_*`、`vllm:external_prefix_cache_*`）
-- ✅ 需要开启 `--enable-prefix-caching` 参数（vLLM 启动时配置）
+- ✅ 需要开启 `--enable-prefix-caching` 参数
+- ✅ 增量模式必须保证 vLLM 进程不重启，否则 metrics 归零，缓存文件将失效（建议 benchmark 前用 `--reset` 重置）
+- ✅ 多 DP 场景下，脚本会自动聚合所有 Engine 的指标，给出端到端总命中率
+- ❌ 如果 External Prefix Cache 未启用，其相关指标显示为 0，不影响端到端计算
 - ✅ 无需安装额外依赖，Python 标准库即可运行
-- ❌ 如果 External Prefix Cache 未配置，其相关指标显示为 0，不影响合并后的总命中率
-- ❌ 本脚本不处理 vLLM 的 `engine=""` 空标签情况（单 DP 组时 engine 可能为空字符串），但依然可以正确统计总数
+
