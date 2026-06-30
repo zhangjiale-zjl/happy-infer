@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>KunKun Pixel Silver Preview</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        font-family: Arial, sans-serif;
+        background: #f4f5f7;
+        color: #18191c;
+      }
+
+      body {
+        display: grid;
+        min-height: 100vh;
+        margin: 0;
+        place-items: center;
+      }
+
+      main {
+        display: grid;
+        gap: 16px;
+        justify-items: center;
+      }
+
+      h1 {
+        margin: 0;
+        font-size: 20px;
+        font-weight: 700;
+      }
+
+      .stage {
+        display: grid;
+        width: min(90vw, 420px);
+        aspect-ratio: 1;
+        place-items: center;
+        border: 1px solid #d8dbe3;
+        border-radius: 8px;
+        background:
+          linear-gradient(45deg, #e8eaf0 25%, transparent 25%),
+          linear-gradient(-45deg, #e8eaf0 25%, transparent 25%),
+          linear-gradient(45deg, transparent 75%, #e8eaf0 75%),
+          linear-gradient(-45deg, transparent 75%, #e8eaf0 75%);
+        background-color: #f8f9fb;
+        background-position:
+          0 0,
+          0 10px,
+          10px -10px,
+          -10px 0;
+        background-size: 20px 20px;
+      }
+
+      .sprite {
+        width: 256px;
+        height: 312px;
+        image-rendering: pixelated;
+        background-image: url("../assets/kunkun-pixel-silver-spritesheet.webp");
+        background-position: 0 0;
+        background-size: 1536px 1872px;
+        animation: idle 1100ms steps(6) infinite;
+      }
+
+      @keyframes idle {
+        from {
+          background-position-x: 0;
+        }
+
+        to {
+          background-position-x: -1536px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>KunKun Pixel Silver</h1>
+      <div class="stage" aria-label="KunKun Pixel Silver animated sprite preview">
+        <div class="sprite"></div>
+      </div>
+    </main>
+  </body>
+</html>
