@@ -1,4 +1,4 @@
 interface:
-  display_name: "Commit/PR Title Format"
-  short_description: "Enforce preferred commit and PR title prefixes."
-  default_prompt: "Use $commit-pr-title-format to choose a concise Chinese commit message or PR title for my local changes."
+  display_name: "Commit/PR/Branch Format"
+  short_description: "Enforce preferred Git branch, commit, and PR prefixes."
+  default_prompt: "Use $commit-pr-title-format to choose a concise branch name, commit message, or PR title for my local changes."

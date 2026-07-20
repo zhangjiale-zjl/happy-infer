@@ -1,15 +1,15 @@
 ---
 name: commit-pr-title-format
-description: "Use when Codex is asked to commit code, draft or create a pull request, choose a commit message, choose a PR title, summarize local changes for version control, or otherwise produce Git/GitHub/GitCode title text. Enforce the user's preferred type prefixes: feat, fix, docs, style, refactor, test, chore, and perf."
+description: "Use when Codex is asked to create or name a Git branch, commit code, draft or create a pull request, choose a commit message, choose a PR title, summarize local changes for version control, or otherwise produce Git/GitHub/GitCode branch or title text. Enforce the user's preferred type prefixes: feat, fix, docs, style, refactor, test, chore, and perf."
 ---
 
-# Commit and PR Title Format
+# Commit, PR, and Branch Title Format
 
 ## Overview
 
-Use the user's commit and PR title convention whenever producing version-control titles. Prefer a short Chinese subject after the type prefix unless the surrounding repository or user request clearly uses another language.
+Use the user's version-control naming convention whenever producing Git branch names, commit titles, or PR titles. Prefer a short Chinese subject after the type prefix for commit and PR titles unless the surrounding repository or user request clearly uses another language.
 
-## Format
+## Commit and PR Title Format
 
 Use:
 
@@ -28,6 +28,29 @@ Choose exactly one of these types:
 - `chore`: 杂项任务、构建、依赖、配置、维护类修改
 - `perf`: 性能优化
 
+## Branch Name Format
+
+Use:
+
+```text
+<type>/<short-slug>
+```
+
+Use the same type selection rules as commit and PR titles. Write `<short-slug>` in short lowercase English words joined by hyphens when possible, unless the repository or user request clearly uses another convention.
+
+Examples:
+
+```text
+feat/pooling-deploy
+fix/node-config-parse
+docs/install-guide
+style/format-deploy-scripts
+refactor/resource-pool-scheduler
+test/scheduler-policy
+chore/build-config
+perf/model-load-time
+```
+
 ## Selection Rules
 
 - Use `feat` for new user-facing or system behavior.
@@ -41,9 +64,11 @@ Choose exactly one of these types:
 
 ## Usage
 
-Before committing or creating a PR, inspect the actual change summary and pick the most specific type. If a change spans multiple categories, choose the type that best describes the primary intent. Keep the subject concise and avoid trailing punctuation.
+Before creating a branch, committing, or creating a PR, inspect the actual change summary and pick the most specific type. If a change spans multiple categories, choose the type that best describes the primary intent.
 
-Examples:
+For commit and PR titles, keep the subject concise and avoid trailing punctuation. For branch names, keep the slug concise, lowercase, and filesystem-safe.
+
+Commit and PR title examples:
 
 ```text
 feat: 新增推理三级池化部署能力
