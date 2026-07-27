@@ -131,9 +131,11 @@ def print_stats(data, title):
 def merge_and_print(prefix, external, title_prefix=""):
     """
     端到端命中率计算：
-        总查询次数 = prefix_queries_total
+        实际总查询次数 = prefix_hits + external_queries
         总命中次数 = prefix_hits + external_hits
-        端到端命中率 = 总命中次数 / 总查询次数
+        端到端命中率 = 总命中次数 / 实际总查询次数
+
+    多 DP 场景下 prefix_queries_total 可能重复计数，因此不能直接作为分母。
     """
     engines = set(prefix.keys()) | set(external.keys())
     if not engines:
@@ -141,20 +143,26 @@ def merge_and_print(prefix, external, title_prefix=""):
         return
 
     print(f"\n{title_prefix}========== End-to-End Combined Cache ==========")
-    print("# 计算公式: (prefix_hits + external_hits) / prefix_queries")
+    print("# 计算公式: (prefix_hits + external_hits) / (prefix_hits + external_queries)")
     total_queries = 0
     total_hits = 0
     for engine in sorted(engines, key=lambda x: int(x) if x.isdigit() else 0):
         p_q = prefix.get(engine, {}).get("queries", 0)
         p_h = prefix.get(engine, {}).get("hits", 0)
+        e_q = external.get(engine, {}).get("queries", 0)
         e_h = external.get(engine, {}).get("hits", 0)
+        actual_queries = p_h + e_q
         combined_hits = p_h + e_h
-        rate = (combined_hits / p_q * 100) if p_q else 0
-        print(f"  Engine{engine}: prefix_queries={p_q}, total_hits={combined_hits}, hit_rate={rate:.2f}%")
-        total_queries += p_q
+        rate = (combined_hits / actual_queries * 100) if actual_queries else 0
+        print(
+            f"  Engine{engine}: prefix_queries={p_q}, prefix_hits={p_h}, "
+            f"external_queries={e_q}, actual_queries={actual_queries}, "
+            f"total_hits={combined_hits}, hit_rate={rate:.2f}%"
+        )
+        total_queries += actual_queries
         total_hits += combined_hits
     overall = (total_hits / total_queries * 100) if total_queries else 0
-    print(f"  Total: prefix_queries={total_queries}, total_hits={total_hits}, hit_rate={overall:.2f}%")
+    print(f"  Total: actual_queries={total_queries}, total_hits={total_hits}, hit_rate={overall:.2f}%")
 
 
 def main():

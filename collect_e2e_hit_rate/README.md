@@ -19,7 +19,7 @@
 2. 支持两种模式：
    - **累积模式**（默认）：直接输出从 vLLM 启动到此刻的累积命中率
    - **增量模式**（`--incremental`）：与上次运行结果做差，输出本次 benchmark 的真实命中率，并自动缓存当前 metrics
-3. 输出三个维度：Prefix Cache、External Prefix Cache、端到端合并命中率（计算公式：总命中 = 本地命中 + 外部命中，总查询 = 本地查询次数）
+3. 输出三个维度：Prefix Cache、External Prefix Cache、端到端合并命中率（计算公式：总命中 = 本地命中 + 外部命中，实际总查询 = 本地命中 + 外部查询）
 4. 缓存文件可自定义路径，支持重置缓存
 
 ## 使用方法
@@ -69,10 +69,10 @@ python cache_hit_rate.py -H localhost -p 8000 --incremental --reset
   Total: queries=412096, hits=329676, hit_rate=80.00%
 
 ========== End-to-End Combined Cache ==========
-# 计算公式: (prefix_hits + external_hits) / prefix_queries
-  Engine0: prefix_queries=256096, total_hits=214886, hit_rate=83.92%
-  Engine1: prefix_queries=256096, total_hits=214886, hit_rate=83.92%
-  Total: prefix_queries=512192, total_hits=429772, hit_rate=83.92%
+# 计算公式: (prefix_hits + external_hits) / (prefix_hits + external_queries)
+  Engine0: prefix_queries=256096, prefix_hits=50048, external_queries=206048, actual_queries=256096, total_hits=214886, hit_rate=83.92%
+  Engine1: prefix_queries=256096, prefix_hits=50048, external_queries=206048, actual_queries=256096, total_hits=214886, hit_rate=83.92%
+  Total: actual_queries=512192, total_hits=429772, hit_rate=83.92%
 ```
 
 ### 第二次运行（增量模式，有缓存）
@@ -93,10 +93,10 @@ External Prefix Cache (增量):
   Total: queries=16000, hits=12800, hit_rate=80.00%
 
 (增量) End-to-End Combined Cache:
-# 计算公式: (prefix_hits + external_hits) / prefix_queries
-  Engine0: prefix_queries=10000, total_hits=8400, hit_rate=84.00%
-  Engine1: prefix_queries=10000, total_hits=8400, hit_rate=84.00%
-  Total: prefix_queries=20000, total_hits=16800, hit_rate=84.00%
+# 计算公式: (prefix_hits + external_hits) / (prefix_hits + external_queries)
+  Engine0: prefix_queries=10000, prefix_hits=2000, external_queries=8000, actual_queries=10000, total_hits=8400, hit_rate=84.00%
+  Engine1: prefix_queries=10000, prefix_hits=2000, external_queries=8000, actual_queries=10000, total_hits=8400, hit_rate=84.00%
+  Total: actual_queries=20000, total_hits=16800, hit_rate=84.00%
 
 ========== 累积值（自 vLLM 启动以来） ==========
   ...（与首次运行类似，但数值已增加）
@@ -111,7 +111,7 @@ External Prefix Cache (增量):
 - **hits**：命中次数（增量模式下为本次新增的命中数）
 - **hit_rate** = hits / queries × 100%
 - **End-to-End 中 total_hits** = prefix_hits + external_hits
-- **End-to-End 中 prefix_queries** 即总查询次数（不重复加 external_queries）
+- **End-to-End 中 actual_queries** = prefix_hits + external_queries；多 DP 下不直接使用可能重复计数的 prefix_queries
 
 ## 注意事项
 
@@ -119,6 +119,6 @@ External Prefix Cache (增量):
 - ✅ 需要开启 `--enable-prefix-caching` 参数
 - ✅ 增量模式必须保证 vLLM 进程不重启，否则 metrics 归零，缓存文件将失效（建议 benchmark 前用 `--reset` 重置）
 - ✅ 多 DP 场景下，脚本会自动聚合所有 Engine 的指标，给出端到端总命中率
-- ❌ 如果 External Prefix Cache 未启用，其相关指标显示为 0，不影响端到端计算
+- ❌ 端到端实际查询数依赖 `external_prefix_cache_queries_total`；未启用 External Prefix Cache 时不能用该公式统计端到端命中率
 - ✅ 无需安装额外依赖，Python 标准库即可运行
 

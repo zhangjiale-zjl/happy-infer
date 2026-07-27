@@ -2,6 +2,8 @@ import textwrap
 import unittest
 
 import argparse
+import contextlib
+import io
 import os
 import shutil
 import tempfile
@@ -9,6 +11,7 @@ import tempfile
 from collect_e2e_hit_rate.collect_e2e_hit_rate import (
     compute_delta,
     load_cache,
+    merge_and_print,
     parse_metrics,
     save_cache,
 )
@@ -170,6 +173,43 @@ class TestIncrementalMode(unittest.TestCase):
         loaded_prefix, loaded_external = load_cache(self.cache_file)
         self.assertEqual(loaded_prefix, {})
         self.assertEqual(loaded_external, {})
+
+
+class TestEndToEndHitRate(unittest.TestCase):
+    @staticmethod
+    def _render(prefix, external):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            merge_and_print(prefix, external)
+        return output.getvalue()
+
+    def test_uses_actual_queries_instead_of_inflated_prefix_queries(self):
+        prefix = {"0": {"queries": 1000, "hits": 20}}
+        external = {"0": {"queries": 80, "hits": 40}}
+
+        output = self._render(prefix, external)
+
+        self.assertIn("actual_queries=100", output)
+        self.assertIn("total_hits=60", output)
+        self.assertIn("hit_rate=60.00%", output)
+
+    def test_multiple_dp_engines_are_aggregated_before_rate_calculation(self):
+        prefix = {
+            "0": {"queries": 1000, "hits": 20},
+            "1": {"queries": 1000, "hits": 30},
+        }
+        external = {
+            "0": {"queries": 80, "hits": 40},
+            "1": {"queries": 70, "hits": 35},
+        }
+
+        output = self._render(prefix, external)
+
+        self.assertIn(
+            "Total: actual_queries=200, total_hits=125, hit_rate=62.50%",
+            output,
+        )
+
 
 class TestArgumentParsing(unittest.TestCase):
     """参数解析：确保 dest 属性名与代码中使用的属性名一致"""
