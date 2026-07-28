@@ -53,6 +53,9 @@ python collect_e2e_hit_rate.py -H localhost -p 8000 --watch
 
 # 10s 统计窗口，每 5s 刷新；时间支持 ms/s/m/h
 python collect_e2e_hit_rate.py --config .\start_proxy.sh --watch --window 10s --refresh 5s
+
+# 自定义过程数据和 HTML 报告目录；Ctrl+C 后自动输出汇总报告
+python collect_e2e_hit_rate.py --watch --report-dir .\reports
 ```
 
 ### 参数说明
@@ -69,6 +72,7 @@ python collect_e2e_hit_rate.py --config .\start_proxy.sh --watch --window 10s --
 | 无        | `--watch`        | flag | `False`                 | 启动持续刷新的终端可视化仪表盘                                  |
 | 无        | `--window`       | duration | `5s`                 | 窗口命中率周期，支持 `500ms`、`10s`、`1m`、`1h`              |
 | 无        | `--refresh`      | duration | `5s`                 | 仪表盘刷新间隔；必须小于或等于窗口周期                             |
+| 无        | `--report-dir`   | path | `hit_rate_reports`       | `--watch` 过程数据与 Ctrl+C 汇总 HTML 的输出目录                 |
 
 ### 可视化字段与计算方式
 
@@ -87,6 +91,22 @@ Prompt 直方图只在指标带 `engine` 标签或端点仅包含一个 Engine �
 若某个 Engine 未暴露 External Prefix Cache 指标，端到端公式无法成立，该行的有效 token 显示 `N/A`、命中率显示 `--`，不会误报为 100%。
 
 窗口统计保存在进程内存中，不写缓存文件。窗口大于刷新间隔（例如 `--window 10s --refresh 5s`）时会保留多份采样快照；刚启动、尚未积累完整窗口时显示 `warming up`。若 vLLM 重启导致 counter 归零，窗口增量会自动按新进程当前值重新计算。
+
+### 过程数据与 Ctrl+C 汇总报告
+
+窗口计算快照仍保存在进程内存中；此外，`--watch` 每次成功刷新时会向报告目录追加一条 JSONL 过程记录。记录包括采样时间、运行时长、实际窗口跨度，以及每个 Engine 和 `TOTAL` 的累计值、窗口值和命中率。抓取失败不会写入伪造样本，下一次成功刷新后继续记录。
+
+按 `Ctrl+C` 后会执行两项收尾动作：
+
+1. 在终端输出本次监控区间汇总。区间值按“最后一个成功样本 - 第一个成功样本”计算，并沿用 counter 重置保护逻辑。
+2. 在 `--report-dir` 生成同名 `.html` 和 `.jsonl` 文件。HTML 是可离线打开的单文件报告，不依赖 CDN 或第三方 Python 包。
+
+HTML 报告包含：
+
+- 各 Engine 与 `TOTAL` 的窗口 E2E 命中率折线；
+- `TOTAL` 的 Prompt Tokens、Valid Tokens、Prefix Hit、External Hit 窗口趋势；
+- 各 Engine 的窗口平均 Prompt 长度折线；
+- 本次监控区间的 Engine 汇总表、最终累计命中率和内嵌原始采样数据。
 
 ## 输出示例
 

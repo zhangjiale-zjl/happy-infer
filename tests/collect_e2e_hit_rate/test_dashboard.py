@@ -1,15 +1,19 @@
 import unittest
 from collections import deque
+from datetime import datetime, timezone
 
 from collect_e2e_hit_rate.collect_e2e_hit_rate import (
     MetricsSnapshot,
     build_dashboard_rows,
+    build_report_sample,
     counter_delta,
     parse_duration,
     parse_metrics,
     parse_prompt_token_stats,
     parse_request_counts,
     render_dashboard,
+    render_html_report,
+    render_session_summary,
     select_window_baseline,
 )
 
@@ -176,6 +180,73 @@ class TestDashboard(unittest.TestCase):
         self.assertEqual((timestamp, value), (5.0, "five"))
 
 
+    def test_report_sample_retains_window_process_values(self):
+        baseline = self.snapshot(20, 80, 40, 10)
+        current = self.snapshot(50, 150, 90, 15)
+        sample = build_report_sample(
+            current,
+            baseline,
+            datetime(2026, 7, 28, 10, 0, tzinfo=timezone.utc),
+            5.0,
+            5.0,
+        )
+        engine = next(row for row in sample["rows"] if row["engine"] == "Engine0")
+        self.assertEqual(engine["window"]["valid_tokens"], 100)
+        self.assertEqual(engine["window"]["prefix_hits"], 30)
+        self.assertEqual(engine["window"]["external_hits"], 50)
+        self.assertAlmostEqual(engine["window_rate"], 80.0)
+        self.assertEqual(sample["elapsed_seconds"], 5.0)
+
+    def test_ctrl_c_summary_uses_first_to_last_sample_delta(self):
+        baseline = self.snapshot(20, 80, 40, 10)
+        current = self.snapshot(50, 150, 90, 15)
+        output = render_session_summary(baseline, current, 5.0)
+        self.assertIn("Watch Session Summary", output)
+        self.assertIn("Engine0", output)
+        self.assertIn("80.00%", output)
+        self.assertIn("Values cover the interval", output)
+
+    def test_html_report_embeds_charts_summary_and_raw_process_data(self):
+        first = MetricsSnapshot(
+            prefix={"0": {"queries": 100, "hits": 20}},
+            external={"0": {"queries": 80, "hits": 40}},
+            requests={"0": 10},
+            total_requests=10,
+            prompt={"0": {"tokens": 10000, "count": 10}},
+            total_prompt_tokens=10000,
+            total_prompt_count=10,
+        )
+        last = MetricsSnapshot(
+            prefix={"0": {"queries": 200, "hits": 50}},
+            external={"0": {"queries": 150, "hits": 90}},
+            requests={"0": 15},
+            total_requests=15,
+            prompt={"0": {"tokens": 18000, "count": 15}},
+            total_prompt_tokens=18000,
+            total_prompt_count=15,
+        )
+        started = datetime(2026, 7, 28, 10, 0, tzinfo=timezone.utc)
+        samples = [
+            build_report_sample(first, first, started, 0.0, 0.0),
+            build_report_sample(last, first, started, 5.0, 5.0),
+        ]
+        report = render_html_report(
+            samples,
+            first,
+            last,
+            [("localhost", 8000)],
+            5.0,
+            5.0,
+            started,
+            datetime(2026, 7, 28, 10, 0, 5, tzinfo=timezone.utc),
+            "session.jsonl",
+        )
+        self.assertIn("<!doctype html>", report)
+        self.assertIn("Window E2E hit rate", report)
+        self.assertGreaterEqual(report.count("<svg"), 3)
+        self.assertIn("80.00%", report)
+        self.assertIn("session.jsonl", report)
+        self.assertIn('id="report-data"', report)
 class TestDuration(unittest.TestCase):
     def test_duration_units(self):
         self.assertEqual(parse_duration("500ms"), 0.5)
