@@ -133,6 +133,6 @@ External Prefix Cache (增量):
 - ✅ 多个 DP Engine 位于不同 IP/Port 时，可重复传入 `--endpoint`；任一端点抓取失败时整次统计失败，避免输出不完整命中率
 - ✅ 多端点输出使用 `IP:Port/EngineX` 区分同名 Engine；增量模式更换端点列表后应执行一次 `--reset`
 - ✅ `--config` 只解析启动命令中的 `--prefiller-hosts/ports`，完全忽略 `--decoder-hosts/ports`，不会修改或调用 Proxy 管理接口
-- ❌ 端到端实际查询数依赖 `external_prefix_cache_queries_total`；未启用 External Prefix Cache 时不能用该公式统计端到端命中率
+- ✅ 支持文件内的静态 `name=value` / `export name=value` 以及当前环境变量；不会执行 `source`、`$()` 或反引号命令- ❌ 端到端实际查询数依赖 `external_prefix_cache_queries_total`；未启用 External Prefix Cache 时不能用该公式统计端到端命中率
 - ✅ 无需安装额外依赖，Python 标准库即可运行
 

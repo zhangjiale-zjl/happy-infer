@@ -26,6 +26,7 @@
 
 import argparse
 import json
+import os
 import re
 import shlex
 import sys
@@ -82,6 +83,78 @@ def fetch_metrics(host: str, port: int) -> str:
         sys.exit(1)
 
 
+SHELL_ASSIGNMENT_PATTERN = re.compile(
+    r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$"
+)
+SHELL_VARIABLE_PATTERN = re.compile(
+    r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))"
+)
+
+
+def parse_shell_assignments(text: str):
+    """收集静态 Shell 变量赋值，不执行脚本。"""
+    assignments = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if line.startswith("#"):
+            line = line[1:].lstrip()
+        if not line:
+            continue
+        match = SHELL_ASSIGNMENT_PATTERN.match(line)
+        if match:
+            assignments[match.group(1)] = match.group(2).strip()
+    return assignments
+
+
+def expand_shell_value(value: str, assignments):
+    """使用文件内静态赋值和当前环境变量展开 Shell 变量。"""
+    resolved = {}
+
+    def resolve_variable(name, stack):
+        if name in resolved:
+            return resolved[name]
+        if name in stack:
+            cycle = " -> ".join([*stack, name])
+            raise ValueError(f"Shell 变量循环引用: {cycle}")
+
+        if name in assignments:
+            raw_value = assignments[name]
+            if "$(" in raw_value or "`" in raw_value:
+                raise ValueError(
+                    f"变量 ${name} 使用了不支持的动态命令表达式"
+                )
+            try:
+                parts = shlex.split(raw_value, comments=True, posix=True)
+            except ValueError as exc:
+                raise ValueError(f"变量 ${name} 解析失败: {exc}") from exc
+            if not parts:
+                variable_value = ""
+            elif len(parts) == 1:
+                variable_value = parts[0]
+            else:
+                raise ValueError(f"变量 ${name} 不是单个静态值")
+        elif name in os.environ:
+            variable_value = os.environ[name]
+        else:
+            raise ValueError(f"未定义 Shell 变量: ${name}")
+
+        next_stack = [*stack, name]
+        expanded = SHELL_VARIABLE_PATTERN.sub(
+            lambda match: resolve_variable(
+                match.group(1) or match.group(2), next_stack
+            ),
+            variable_value,
+        )
+        if "$(" in expanded or "`" in expanded:
+            raise ValueError(f"变量 ${name} 包含不支持的动态命令表达式")
+        resolved[name] = expanded
+        return expanded
+
+    return SHELL_VARIABLE_PATTERN.sub(
+        lambda match: resolve_variable(match.group(1) or match.group(2), []),
+        value,
+    )
+
 def parse_proxy_config_text(text: str):
     """从 Proxy 启动命令中解析 --prefiller-hosts/ports。"""
     command_parts = []
@@ -126,8 +199,15 @@ def parse_proxy_config_text(text: str):
             raise ValueError(f"{option} 没有配置值")
         return values
 
-    hosts = option_values("--prefiller-hosts")
-    port_values = option_values("--prefiller-ports")
+    assignments = parse_shell_assignments(text)
+    hosts = [
+        expand_shell_value(value, assignments)
+        for value in option_values("--prefiller-hosts")
+    ]
+    port_values = [
+        expand_shell_value(value, assignments)
+        for value in option_values("--prefiller-ports")
+    ]
     if len(hosts) != len(port_values):
         raise ValueError("--prefiller-hosts 与 --prefiller-ports 数量不一致")
 

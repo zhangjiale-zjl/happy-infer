@@ -305,6 +305,53 @@ class TestMultipleEndpoints(unittest.TestCase):
             [("127.0.0.1", 8100), ("127.0.0.2", 8101)],
         )
 
+    def test_parse_proxy_config_expands_static_shell_variables(self):
+        config = "\n".join([
+            "# node_p0_0_ip=10.0.0.1",
+            'export node_p0_1_ip="10.0.0.2"',
+            "node_p0_0_port=6700",
+            "# node_p0_1_port=6701",
+            "# python load_balance_proxy_server_example.py \\",
+            "#   --prefiller-hosts $node_p0_0_ip ${node_p0_1_ip} \\",
+            "#   --prefiller-ports ${node_p0_0_port} $node_p0_1_port \\",
+            "#   --decoder-hosts 10.0.0.3 --decoder-ports 6800",
+        ])
+
+        endpoints = parse_proxy_config_text(config)
+
+        self.assertEqual(
+            endpoints,
+            [("10.0.0.1", 6700), ("10.0.0.2", 6701)],
+        )
+
+    def test_parse_proxy_config_uses_environment_variables(self):
+        config = " ".join([
+            "python load_balance_proxy_server_example.py",
+            "--prefiller-hosts $PREFILL_TEST_IP",
+            "--prefiller-ports 6700",
+        ])
+        with patch.dict(os.environ, {"PREFILL_TEST_IP": "10.0.0.9"}):
+            endpoints = parse_proxy_config_text(config)
+        self.assertEqual(endpoints, [("10.0.0.9", 6700)])
+
+    def test_parse_proxy_config_rejects_unresolved_shell_variable(self):
+        config = " ".join([
+            "python load_balance_proxy_server_example.py",
+            "--prefiller-hosts $UNDEFINED_PREFILL_IP",
+            "--prefiller-ports 6700",
+        ])
+        with self.assertRaisesRegex(ValueError, r"\$UNDEFINED_PREFILL_IP"):
+            parse_proxy_config_text(config)
+
+    def test_parse_proxy_config_rejects_dynamic_shell_expression(self):
+        config = "\n".join([
+            "node_p0_0_ip=$(hostname -I)",
+            "python load_balance_proxy_server_example.py \\",
+            "  --prefiller-hosts $node_p0_0_ip \\",
+            "  --prefiller-ports 6700",
+        ])
+        with self.assertRaisesRegex(ValueError, "动态命令表达式"):
+            parse_proxy_config_text(config)
     def test_parse_proxy_config_rejects_mismatched_prefill_values(self):
         config = " ".join([
             "python load_balance_proxy_server_example.py",
