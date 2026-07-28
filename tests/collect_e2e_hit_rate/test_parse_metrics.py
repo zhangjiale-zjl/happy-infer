@@ -1,15 +1,26 @@
 import textwrap
 import unittest
+from unittest.mock import patch
 
 import argparse
+import contextlib
+import io
 import os
 import shutil
 import tempfile
 
 from collect_e2e_hit_rate.collect_e2e_hit_rate import (
+    build_parser,
+    collect_metrics,
     compute_delta,
+    format_endpoint,
     load_cache,
+    merge_and_print,
+    namespace_metrics,
+    parse_endpoint,
     parse_metrics,
+    parse_proxy_config_file,
+    parse_proxy_config_text,
     save_cache,
 )
 
@@ -170,6 +181,207 @@ class TestIncrementalMode(unittest.TestCase):
         loaded_prefix, loaded_external = load_cache(self.cache_file)
         self.assertEqual(loaded_prefix, {})
         self.assertEqual(loaded_external, {})
+
+
+class TestEndToEndHitRate(unittest.TestCase):
+    @staticmethod
+    def _render(prefix, external):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            merge_and_print(prefix, external)
+        return output.getvalue()
+
+    def test_uses_actual_queries_instead_of_inflated_prefix_queries(self):
+        prefix = {"0": {"queries": 1000, "hits": 20}}
+        external = {"0": {"queries": 80, "hits": 40}}
+
+        output = self._render(prefix, external)
+
+        self.assertIn("actual_queries=100", output)
+        self.assertIn("total_hits=60", output)
+        self.assertIn("hit_rate=60.00%", output)
+
+    def test_multiple_dp_engines_are_aggregated_before_rate_calculation(self):
+        prefix = {
+            "0": {"queries": 1000, "hits": 20},
+            "1": {"queries": 1000, "hits": 30},
+        }
+        external = {
+            "0": {"queries": 80, "hits": 40},
+            "1": {"queries": 70, "hits": 35},
+        }
+
+        output = self._render(prefix, external)
+
+        self.assertIn(
+            "Total: actual_queries=200, total_hits=125, hit_rate=62.50%",
+            output,
+        )
+
+
+class TestMultipleEndpoints(unittest.TestCase):
+    def test_parse_ipv4_endpoint(self):
+        self.assertEqual(parse_endpoint("10.0.0.1:8000"), ("10.0.0.1", 8000))
+
+    def test_parse_ipv6_endpoint(self):
+        endpoint = parse_endpoint("[2001:db8::1]:9000")
+        self.assertEqual(endpoint, ("2001:db8::1", 9000))
+        self.assertEqual(format_endpoint(*endpoint), "[2001:db8::1]:9000")
+
+    def test_parse_endpoint_rejects_invalid_port(self):
+        with self.assertRaises(argparse.ArgumentTypeError):
+            parse_endpoint("10.0.0.1:70000")
+
+    def test_parser_accepts_repeated_endpoints(self):
+        args = build_parser().parse_args([
+            "--endpoint", "10.0.0.1:8000",
+            "--endpoint", "10.0.0.2:8001",
+        ])
+        self.assertEqual(
+            args.endpoints,
+            [("10.0.0.1", 8000), ("10.0.0.2", 8001)],
+        )
+
+    def test_namespace_prevents_engine_id_collisions(self):
+        metrics = {"0": {"queries": 100, "hits": 20}}
+        namespaced = namespace_metrics(metrics, "10.0.0.1:8000")
+        self.assertEqual(
+            namespaced,
+            {"10.0.0.1:8000/Engine0": {"queries": 100, "hits": 20}},
+        )
+
+    @patch("collect_e2e_hit_rate.collect_e2e_hit_rate.fetch_metrics")
+    def test_collects_and_keeps_multiple_endpoints_separate(self, fetch):
+        fetch.side_effect = [
+            "\n".join([
+                'vllm:prefix_cache_queries_total{engine="0"} 100',
+                'vllm:prefix_cache_hits_total{engine="0"} 20',
+                'vllm:external_prefix_cache_queries_total{engine="0"} 80',
+                'vllm:external_prefix_cache_hits_total{engine="0"} 40',
+            ]),
+            "\n".join([
+                'vllm:prefix_cache_queries_total{engine="0"} 200',
+                'vllm:prefix_cache_hits_total{engine="0"} 30',
+                'vllm:external_prefix_cache_queries_total{engine="0"} 70',
+                'vllm:external_prefix_cache_hits_total{engine="0"} 35',
+            ]),
+        ]
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            prefix, external = collect_metrics([
+                ("10.0.0.1", 8000),
+                ("10.0.0.2", 8001),
+            ])
+
+        self.assertEqual(
+            set(prefix),
+            {"10.0.0.1:8000/Engine0", "10.0.0.2:8001/Engine0"},
+        )
+        self.assertEqual(external["10.0.0.2:8001/Engine0"]["hits"], 35)
+        self.assertEqual(fetch.call_count, 2)
+
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            merge_and_print(prefix, external)
+        self.assertIn(
+            "Total: actual_queries=200, total_hits=125, hit_rate=62.50%",
+            output.getvalue(),
+        )
+
+    def test_parse_proxy_config_uses_prefill_instances_only(self):
+        config = "\n".join([
+            "# python load_balance_proxy_server_example.py \\",
+            "#   --host 0.0.0.0 --port 9000 --workers 2 \\",
+            "#   --prefiller-hosts 127.0.0.1 127.0.0.2 \\",
+            "#   --prefiller-ports 8100 8101 \\",
+            "#   --decoder-hosts 127.0.0.3 127.0.0.4 \\",
+            "#   --decoder-ports 8200 8201",
+        ])
+
+        endpoints = parse_proxy_config_text(config)
+
+        self.assertEqual(
+            endpoints,
+            [("127.0.0.1", 8100), ("127.0.0.2", 8101)],
+        )
+
+    def test_parse_proxy_config_expands_static_shell_variables(self):
+        config = "\n".join([
+            "# node_p0_0_ip=10.0.0.1",
+            'export node_p0_1_ip="10.0.0.2"',
+            "node_p0_0_port=6700",
+            "# node_p0_1_port=6701",
+            "# python load_balance_proxy_server_example.py \\",
+            "#   --prefiller-hosts $node_p0_0_ip ${node_p0_1_ip} \\",
+            "#   --prefiller-ports ${node_p0_0_port} $node_p0_1_port \\",
+            "#   --decoder-hosts 10.0.0.3 --decoder-ports 6800",
+        ])
+
+        endpoints = parse_proxy_config_text(config)
+
+        self.assertEqual(
+            endpoints,
+            [("10.0.0.1", 6700), ("10.0.0.2", 6701)],
+        )
+
+    def test_parse_proxy_config_uses_environment_variables(self):
+        config = " ".join([
+            "python load_balance_proxy_server_example.py",
+            "--prefiller-hosts $PREFILL_TEST_IP",
+            "--prefiller-ports 6700",
+        ])
+        with patch.dict(os.environ, {"PREFILL_TEST_IP": "10.0.0.9"}):
+            endpoints = parse_proxy_config_text(config)
+        self.assertEqual(endpoints, [("10.0.0.9", 6700)])
+
+    def test_parse_proxy_config_rejects_unresolved_shell_variable(self):
+        config = " ".join([
+            "python load_balance_proxy_server_example.py",
+            "--prefiller-hosts $UNDEFINED_PREFILL_IP",
+            "--prefiller-ports 6700",
+        ])
+        with self.assertRaisesRegex(ValueError, r"\$UNDEFINED_PREFILL_IP"):
+            parse_proxy_config_text(config)
+
+    def test_parse_proxy_config_rejects_dynamic_shell_expression(self):
+        config = "\n".join([
+            "node_p0_0_ip=$(hostname -I)",
+            "python load_balance_proxy_server_example.py \\",
+            "  --prefiller-hosts $node_p0_0_ip \\",
+            "  --prefiller-ports 6700",
+        ])
+        with self.assertRaisesRegex(ValueError, "动态命令表达式"):
+            parse_proxy_config_text(config)
+    def test_parse_proxy_config_rejects_mismatched_prefill_values(self):
+        config = " ".join([
+            "python load_balance_proxy_server_example.py",
+            "--prefiller-hosts 127.0.0.1 127.0.0.2",
+            "--prefiller-ports 8100",
+        ])
+        with self.assertRaises(ValueError):
+            parse_proxy_config_text(config)
+
+    def test_parse_proxy_config_file(self):
+        config = " ".join([
+            "python load_balance_proxy_server_example.py",
+            "--prefiller-hosts 10.0.0.1 10.0.0.2",
+            "--prefiller-ports 8000 8001",
+        ])
+        with tempfile.TemporaryDirectory(dir=os.getcwd()) as tmpdir:
+            config_file = os.path.join(tmpdir, "proxy-command.txt")
+            with open(config_file, "w", encoding="utf-8") as file:
+                file.write(config)
+            relative_config_file = os.path.relpath(config_file, os.getcwd())
+            endpoints = parse_proxy_config_file(relative_config_file)
+
+        self.assertEqual(
+            endpoints,
+            [("10.0.0.1", 8000), ("10.0.0.2", 8001)],
+        )
+
+    def test_parser_accepts_proxy_config_file(self):
+        args = build_parser().parse_args(["--config", "start_proxy.sh"])
+        self.assertEqual(str(args.proxy_config), "start_proxy.sh")
 
 class TestArgumentParsing(unittest.TestCase):
     """参数解析：确保 dest 属性名与代码中使用的属性名一致"""

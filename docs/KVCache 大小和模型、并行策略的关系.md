@@ -13,6 +13,16 @@ KV Cache per Token = num_layers × kv_heads × head_dim × 2 × dtype_size
 | 2          | K 和 V 两个矩阵                 |
 | dtype_size | 数据类型字节数（BF16/FP16=2，FP8=1） |
 
+### 混合注意力（以 Qwen3.5 为例）
+
+Qwen3.5 只有 Full Attention 层产生随 token 数增长的 KV Cache；DeltaNet 层使用固定的 recurrent/conv state，不计入此处的 `KV Cache per Token`。
+
+```text
+full_attention_layers = num_layers / full_attention_interval
+
+KV Cache per Token = full_attention_layers × kv_heads × head_dim × 2 × dtype_size
+```
+
 ### MLA（以 DeepSeek 为例）
 
 **标准 MLA（DeepSeek-V2 / V3 / V3.1 / R1）**  
@@ -58,20 +68,21 @@ KV Cache per Token = num_layers × (kv_lora_rank + qk_rope_head_dim + index_head
 
 ## 常见模型 KV Cache 大小（page_first，block_size = 128）
 
-| Model                     | 架构  | (kv_lora_rank,qk_rope_head_dim,index_head_dim) | num_layers | kv_heads | head_dim | dtype | TP  | kv_block_size/per_ rank |
-| ------------------------- | --- | ---------------------------------------------- | ---------- | -------- | -------- | ----- | --- | ----------------------- |
-| DeepSeek-V4-pro           | MLA | (512，64，128)                                   | 61         | -        | -        | BF16  | -   | 10.484 MB               |
-| DeepSeek-V4-Flash         | MLA | (512，64，128)                                   | 61         | -        | -        | BF16  | -   | 10.484 MB               |
-| **DeepSeek-V3.2**         | MLA | (512，64，128)                                   | 61         | -        | -        | BF16  | -   | 10.484 MB               |
-| **DeepSeek-V3.1**         | MLA | (512，64，/)                                     | 61         | -        | -        | BF16  | -   | 8.578 MB                |
-| **DeepSeek-V3**           | MLA | (512，64，/)                                     | 61         | -        | -        | BF16  | -   | 8.578 MB                |
-| **DeepSeek-R1**           | MLA | (512，64，/)                                     | 61         | -        | -        | BF16  | -   | 8.578 MB                |
-| **DeepSeek-V2-Lite-Chat** | MLA | (512，64，/)                                     | 27         | -        | -        | BF16  | -   | 3.797 MB                |
-| **Kimi-K2.5**             | MLA | (512，64，/)                                     | 61         | -        | -        | BF16  | 16  | 8.578 MB                |
-| **GLM-5.1**               | MLA | (512，64，128)                                   | 78         | -        | -        | BF16  | 8   | 13.406 MB               |
-| **GLM-4.7**               | GQA | -                                              | 92         | 8        | 128      | BF16  | 8   | 5.750 MB                |
-| **Qwen3-32B-W8A8**        | GQA | -                                              | 64         | 8        | 128      | BF16  | 4   | 8.000 MB                |
-| **MiniMax-M2.5**          | GQA | -                                              | 62         | 8        | 128      | BF16  | 16  | 3.875 MB                |
+| Model                     | 架构     | (kv_lora_rank,qk_rope_head_dim,index_head_dim) | num_layers | full_attention_interval | kv_heads | head_dim | dtype | TP  | kv_block_size/per_ rank |
+| ------------------------- | ------ | ---------------------------------------------- | ---------- | ----------------------- | -------- | -------- | ----- | --- | ----------------------- |
+| DeepSeek-V4-pro           | MLA    | (512，64，128)                                   | 61         | -                       | -        | -        | BF16  | -   | 10.484 MB               |
+| DeepSeek-V4-Flash         | MLA    | (512，64，128)                                   | 61         | -                       | -        | -        | BF16  | -   | 10.484 MB               |
+| **DeepSeek-V3.2**         | MLA    | (512，64，128)                                   | 61         | -                       | -        | -        | BF16  | -   | 10.484 MB               |
+| **DeepSeek-V3.1**         | MLA    | (512，64，/)                                     | 61         | -                       | -        | -        | BF16  | -   | 8.578 MB                |
+| **DeepSeek-V3**           | MLA    | (512，64，/)                                     | 61         | -                       | -        | -        | BF16  | -   | 8.578 MB                |
+| **DeepSeek-R1**           | MLA    | (512，64，/)                                     | 61         | -                       | -        | -        | BF16  | -   | 8.578 MB                |
+| **DeepSeek-V2-Lite-Chat** | MLA    | (512，64，/)                                     | 27         | -                       | -        | -        | BF16  | -   | 3.797 MB                |
+| **Kimi-K2.5**             | MLA    | (512，64，/)                                     | 61         | -                       | -        | -        | BF16  | 16  | 8.578 MB                |
+| **GLM-5.1**               | MLA    | (512，64，128)                                   | 78         | -                       | -        | -        | BF16  | 8   | 13.406 MB               |
+| **GLM-4.7**               | GQA    | -                                              | 92         | -                       | 8        | 128      | BF16  | 8   | 5.750 MB                |
+| **Qwen3-32B-W8A8**        | GQA    | -                                              | 64         | -                       | 8        | 128      | BF16  | 4   | 8.000 MB                |
+| **Qwen3.5-397B-A17B**     | Hybrid | -                                              | 60         | 4                       | 2        | 256      | BF16  | 8   | 1.875 MiB               |
+| **MiniMax-M2.5**          | GQA    | -                                              | 62         | -                       | 8        | 128      | BF16  | 16  | 3.875 MB                |
 > **说明**：
 > - '-'：表示该参数对`kv_block_size`无影响
 > - '/'：表示当前模型没有此参数
