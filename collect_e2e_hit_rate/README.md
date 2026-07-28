@@ -38,6 +38,15 @@ python cache_hit_rate.py -H 192.168.1.100 -p 8080 --inc -c my_cache.json
 
 # 重置缓存（清除已有基线，重新开始）
 python cache_hit_rate.py -H localhost -p 8000 --incremental --reset
+
+# 多个独立 DP Engine（--endpoint/-e 可重复指定）
+python cache_hit_rate.py \
+  --endpoint 10.0.0.1:8000 \
+  --endpoint 10.0.0.2:8001 \
+  --endpoint 10.0.0.3:9000
+
+# 从指定文件中的 Proxy 启动命令解析 P 实例（不统计 D 实例）
+python cache_hit_rate.py --config .\start_proxy.sh
 ```
 
 ### 参数说明
@@ -49,6 +58,8 @@ python cache_hit_rate.py -H localhost -p 8000 --incremental --reset
 | `--inc`   | `--incremental` | flag | `False`                    | 启用增量模式（需要缓存文件）                                      |
 | `-c`      | `--cache-file`  | str  | `.vllm_metrics_cache.json` | 增量模式下缓存文件路径                                         |
 | `--reset` | `--reset-cache` | flag | `False`                    | 重置缓存，将当前 metrics 保存为基线                              |
+| `-e`      | `--endpoint`    | str  | 无                         | vLLM `HOST:PORT`，可重复指定；设置后忽略 `-H/-p`                  |
+| 无        | `--config`       | path | 无                       | 包含 Proxy 启动命令的文件；支持相对路径，解析 P 实例配置             |
 
 ## 输出示例
 
@@ -119,6 +130,9 @@ External Prefix Cache (增量):
 - ✅ 需要开启 `--enable-prefix-caching` 参数
 - ✅ 增量模式必须保证 vLLM 进程不重启，否则 metrics 归零，缓存文件将失效（建议 benchmark 前用 `--reset` 重置）
 - ✅ 多 DP 场景下，脚本会自动聚合所有 Engine 的指标，给出端到端总命中率
+- ✅ 多个 DP Engine 位于不同 IP/Port 时，可重复传入 `--endpoint`；任一端点抓取失败时整次统计失败，避免输出不完整命中率
+- ✅ 多端点输出使用 `IP:Port/EngineX` 区分同名 Engine；增量模式更换端点列表后应执行一次 `--reset`
+- ✅ `--config` 只解析启动命令中的 `--prefiller-hosts/ports`，完全忽略 `--decoder-hosts/ports`，不会修改或调用 Proxy 管理接口
 - ❌ 端到端实际查询数依赖 `external_prefix_cache_queries_total`；未启用 External Prefix Cache 时不能用该公式统计端到端命中率
 - ✅ 无需安装额外依赖，Python 标准库即可运行
 
