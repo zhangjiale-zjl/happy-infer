@@ -4,34 +4,39 @@
 增量模式会缓存上次的 metrics，计算两次之间的差值，得到本次 benchmark 的真实命中率。
 用法:
     # 单次累积统计（默认，不保存状态）
-    python cache_hit_rate.py -H localhost -p 8000
+    python collect_e2e_hit_rate.py -H localhost -p 8000
 
     # 增量模式：自动保存/读取缓存文件，计算本次增量
-    python cache_hit_rate.py -H localhost -p 8000 --inc
+    python collect_e2e_hit_rate.py -H localhost -p 8000 --inc
 
     # 增量模式并指定缓存文件路径
-    python cache_hit_rate.py -H localhost -p 8000 --inc -c my_cache.json
+    python collect_e2e_hit_rate.py -H localhost -p 8000 --inc -c my_cache.json
 
     # 重置缓存（下次运行从零开始）
-    python cache_hit_rate.py -H localhost -p 8000 --inc --reset
+    python collect_e2e_hit_rate.py -H localhost -p 8000 --inc --reset
 
     # 多个独立 DP Engine（可重复指定 --endpoint）
-    python cache_hit_rate.py \
+    python collect_e2e_hit_rate.py \
         --endpoint 10.0.0.1:8000 \
         --endpoint 10.0.0.2:8001
 
     # 从指定文件中的 Proxy 启动命令解析并仅统计 P 实例
-    python cache_hit_rate.py --config ./start_proxy.sh
+    python collect_e2e_hit_rate.py --config ./start_proxy.sh
 """
 
 import argparse
 import json
+import html
 import os
 import re
 import shlex
 import sys
-from collections import defaultdict
+import time
+from collections import defaultdict, deque
+from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
+from typing import Optional
 from urllib.request import urlopen
 from urllib.error import URLError
 
@@ -73,14 +78,17 @@ def format_endpoint(host: str, port: int) -> str:
     return f"{formatted_host}:{port}"
 
 
+class MetricsFetchError(RuntimeError):
+    """Raised when a metrics endpoint cannot be scraped."""
+
+
 def fetch_metrics(host: str, port: int) -> str:
     url = f"http://{format_endpoint(host, port)}/metrics"
     try:
         with urlopen(url, timeout=10) as resp:
             return resp.read().decode("utf-8")
-    except URLError as e:
-        print(f"错误: 无法连接 {url} - {e}", file=sys.stderr)
-        sys.exit(1)
+    except URLError as exc:
+        raise MetricsFetchError(f"cannot connect to {url}: {exc}") from exc
 
 
 SHELL_ASSIGNMENT_PATTERN = re.compile(
@@ -227,38 +235,131 @@ def parse_proxy_config_file(config_file):
     text = Path(config_file).read_text(encoding="utf-8-sig")
     return parse_proxy_config_text(text)
 
+METRIC_SAMPLE_PATTERN = re.compile(
+    r"^\s*(vllm:[A-Za-z_:][A-Za-z0-9_:]*)"
+    r"(?:\{([^}]*)\})?\s+([-\d.eE+]+)(?:\s+\d+)?\s*$"
+)
+ENGINE_LABEL_PATTERN = re.compile(
+    r'(?:^|,)\s*engine="((?:\\.|[^"])*)"\s*(?:,|$)'
+)
+CACHE_METRIC_NAMES = {
+    "vllm:prefix_cache_queries": ("prefix", "queries"),
+    "vllm:prefix_cache_queries_total": ("prefix", "queries"),
+    "vllm:prefix_cache_hits": ("prefix", "hits"),
+    "vllm:prefix_cache_hits_total": ("prefix", "hits"),
+    "vllm:external_prefix_cache_queries": ("external", "queries"),
+    "vllm:external_prefix_cache_queries_total": ("external", "queries"),
+    "vllm:external_prefix_cache_hits": ("external", "hits"),
+    "vllm:external_prefix_cache_hits_total": ("external", "hits"),
+}
+REQUEST_METRIC_NAMES = {
+    "vllm:request_success",
+    "vllm:request_success_total",
+}
+PROMPT_TOKEN_METRIC_NAMES = {
+    "vllm:request_prompt_tokens_sum": "tokens",
+    "vllm:request_prompt_tokens_count": "count",
+}
+
+
+def engine_sort_key(engine):
+    return (0, int(engine)) if engine.isdigit() else (1, engine)
+
+
+def iter_metric_samples(text):
+    """Yield numeric samples from the Prometheus exposition text."""
+    for line in text.splitlines():
+        match = METRIC_SAMPLE_PATTERN.match(line)
+        if not match:
+            continue
+        name, labels, value_text = match.groups()
+        engine_match = ENGINE_LABEL_PATTERN.search(labels or "")
+        engine = engine_match.group(1) if engine_match else None
+        yield name, engine, int(float(value_text))
+
+
+def parse_request_counts(text, engines):
+    """Return per-engine and endpoint totals for finished requests."""
+    by_engine = defaultdict(int)
+    endpoint_total = 0
+    has_engine_samples = False
+    has_endpoint_samples = False
+
+    for name, engine, value in iter_metric_samples(text):
+        if name not in REQUEST_METRIC_NAMES:
+            continue
+        if engine is None:
+            endpoint_total += value
+            has_endpoint_samples = True
+        else:
+            by_engine[engine or "0"] += value
+            has_engine_samples = True
+
+    if has_engine_samples:
+        result = dict(by_engine)
+        return result, sum(result.values())
+    if not has_endpoint_samples:
+        return {}, None
+
+    engine_names = sorted(engines, key=engine_sort_key)
+    if len(engine_names) == 1:
+        return {engine_names[0]: endpoint_total}, endpoint_total
+    return {}, endpoint_total
+
+
+def parse_prompt_token_stats(text, engines):
+    """Return request prompt-token histogram sums/counts by Engine and endpoint."""
+    by_engine = defaultdict(lambda: {"tokens": None, "count": None})
+    endpoint = {"tokens": None, "count": None}
+    has_engine_samples = False
+    has_endpoint_samples = False
+
+    def add_value(target, field_name, value):
+        if target[field_name] is None:
+            target[field_name] = 0
+        target[field_name] += value
+
+    for name, engine, value in iter_metric_samples(text):
+        field_name = PROMPT_TOKEN_METRIC_NAMES.get(name)
+        if field_name is None:
+            continue
+        if engine is None:
+            add_value(endpoint, field_name, value)
+            has_endpoint_samples = True
+        else:
+            add_value(by_engine[engine or "0"], field_name, value)
+            has_engine_samples = True
+
+    if has_engine_samples:
+        result = {engine: values.copy() for engine, values in by_engine.items()}
+
+        def aggregate(field_name):
+            values = [stats[field_name] for stats in result.values()]
+            return None if any(value is None for value in values) else sum(values)
+
+        return result, aggregate("tokens"), aggregate("count")
+    if not has_endpoint_samples:
+        return {}, None, None
+
+    engine_names = sorted(engines, key=engine_sort_key)
+    if len(engine_names) == 1:
+        return (
+            {engine_names[0]: endpoint.copy()}, endpoint["tokens"], endpoint["count"]
+        )
+    return {}, endpoint["tokens"], endpoint["count"]
+
+
 def parse_metrics(text: str):
     prefix = defaultdict(lambda: {"queries": 0, "hits": 0})
     external = defaultdict(lambda: {"queries": 0, "hits": 0})
 
-    patterns = {
-        "prefix_queries": re.compile(r'vllm:prefix_cache_queries_total\{engine="([^"]*)"[^}]*\}\s+([-\d\.eE\+]+)'),
-        "prefix_hits": re.compile(r'vllm:prefix_cache_hits_total\{engine="([^"]*)"[^}]*\}\s+([-\d\.eE\+]+)'),
-        "ext_queries": re.compile(r'vllm:external_prefix_cache_queries_total\{engine="([^"]*)"[^}]*\}\s+([-\d\.eE\+]+)'),
-        "ext_hits": re.compile(r'vllm:external_prefix_cache_hits_total\{engine="([^"]*)"[^}]*\}\s+([-\d\.eE\+]+)'),
-    }
-
-    for line in text.splitlines():
-        m = patterns["prefix_queries"].search(line)
-        if m:
-            engine = m.group(1) if m.group(1) else "0"
-            prefix[engine]["queries"] += int(float(m.group(2)))
+    targets = {"prefix": prefix, "external": external}
+    for name, engine, value in iter_metric_samples(text):
+        metric = CACHE_METRIC_NAMES.get(name)
+        if metric is None:
             continue
-        m = patterns["prefix_hits"].search(line)
-        if m:
-            engine = m.group(1) if m.group(1) else "0"
-            prefix[engine]["hits"] += int(float(m.group(2)))
-            continue
-        m = patterns["ext_queries"].search(line)
-        if m:
-            engine = m.group(1) if m.group(1) else "0"
-            external[engine]["queries"] += int(float(m.group(2)))
-            continue
-        m = patterns["ext_hits"].search(line)
-        if m:
-            engine = m.group(1) if m.group(1) else "0"
-            external[engine]["hits"] += int(float(m.group(2)))
-            continue
+        cache_name, field = metric
+        targets[cache_name][engine or "0"][field] += value
 
     return dict(prefix), dict(external)
 
@@ -271,26 +372,96 @@ def namespace_metrics(data, endpoint):
     }
 
 
-def collect_metrics(endpoints):
-    """抓取一个或多个 vLLM /metrics 端点并合并指标。"""
+def namespace_counts(data, endpoint):
+    return {
+        f"{endpoint}/Engine{engine}": value
+        for engine, value in data.items()
+    }
+
+
+@dataclass
+class MetricsSnapshot:
+    prefix: dict
+    external: dict
+    requests: dict
+    total_requests: Optional[int]
+    prompt: dict = field(default_factory=dict)
+    total_prompt_tokens: Optional[int] = None
+    total_prompt_count: Optional[int] = None
+
+
+def collect_metrics_snapshot(endpoints, quiet=False):
+    """Fetch and combine cache and request counters from all endpoints."""
     prefix = {}
     external = {}
+    requests = {}
+    total_requests = 0
+    all_request_totals_available = True
+    prompt = {}
+    total_prompt_tokens = 0
+    total_prompt_count = 0
+    all_prompt_token_totals_available = True
+    all_prompt_count_totals_available = True
     multiple_endpoints = len(endpoints) > 1
 
     for host, port in endpoints:
         endpoint = format_endpoint(host, port)
-        print(f"正在从 http://{endpoint}/metrics 获取数据...", file=sys.stderr)
+        if not quiet:
+            print(f"Fetching http://{endpoint}/metrics ...", file=sys.stderr)
         metrics_text = fetch_metrics(host, port)
         endpoint_prefix, endpoint_external = parse_metrics(metrics_text)
+        endpoint_engines = set(endpoint_prefix) | set(endpoint_external)
+        endpoint_requests, endpoint_total_requests = parse_request_counts(
+            metrics_text, endpoint_engines
+        )
+        endpoint_prompt, endpoint_prompt_tokens, endpoint_prompt_count = (
+            parse_prompt_token_stats(metrics_text, endpoint_engines)
+        )
 
         if multiple_endpoints:
             endpoint_prefix = namespace_metrics(endpoint_prefix, endpoint)
             endpoint_external = namespace_metrics(endpoint_external, endpoint)
+            endpoint_requests = namespace_counts(endpoint_requests, endpoint)
+            endpoint_prompt = namespace_metrics(endpoint_prompt, endpoint)
 
         prefix.update(endpoint_prefix)
         external.update(endpoint_external)
+        requests.update(endpoint_requests)
+        prompt.update(endpoint_prompt)
+        if endpoint_total_requests is None:
+            all_request_totals_available = False
+        else:
+            total_requests += endpoint_total_requests
+        if endpoint_prompt_tokens is None:
+            all_prompt_token_totals_available = False
+        else:
+            total_prompt_tokens += endpoint_prompt_tokens
+        if endpoint_prompt_count is None:
+            all_prompt_count_totals_available = False
+        else:
+            total_prompt_count += endpoint_prompt_count
 
-    return prefix, external
+    if not all_request_totals_available:
+        total_requests = None
+    if not all_prompt_token_totals_available:
+        total_prompt_tokens = None
+    if not all_prompt_count_totals_available:
+        total_prompt_count = None
+    return MetricsSnapshot(
+        prefix=prefix,
+        external=external,
+        requests=requests,
+        total_requests=total_requests,
+        prompt=prompt,
+        total_prompt_tokens=total_prompt_tokens,
+        total_prompt_count=total_prompt_count,
+    )
+
+
+def collect_metrics(endpoints):
+    """Keep the original two-value API for existing callers."""
+    snapshot = collect_metrics_snapshot(endpoints)
+    return snapshot.prefix, snapshot.external
 
 
 def save_cache(prefix, external, cache_file):
@@ -394,6 +565,1004 @@ def merge_and_print(prefix, external, title_prefix=""):
     print(f"  Total: actual_queries={total_queries}, total_hits={total_hits}, hit_rate={overall:.2f}%")
 
 
+def parse_duration(value):
+    """Parse durations such as 500ms, 5s, 1.5m, or 1h."""
+    match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*(ms|s|m|h)?\s*", str(value).lower())
+    if not match:
+        raise argparse.ArgumentTypeError(
+            f"invalid duration {value!r}; use forms such as 500ms, 5s, 1m"
+        )
+    amount = float(match.group(1))
+    factor = {None: 1.0, "ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0}[
+        match.group(2)
+    ]
+    seconds = amount * factor
+    if seconds <= 0:
+        raise argparse.ArgumentTypeError("duration must be greater than zero")
+    return seconds
+
+
+def format_duration(seconds):
+    if seconds < 1:
+        return f"{seconds * 1000:g}ms"
+    if seconds < 60:
+        return f"{seconds:g}s"
+    if seconds % 60 == 0 and seconds < 3600:
+        return f"{seconds / 60:g}m"
+    if seconds % 3600 == 0:
+        return f"{seconds / 3600:g}h"
+    return f"{seconds:g}s"
+
+
+def counter_delta(current, previous):
+    """Compute a counter delta and treat a lower value as a process reset."""
+    if current is None or previous is None:
+        return None
+    return current - previous if current >= previous else current
+
+
+def _add_optional(left, right):
+    return None if left is None or right is None else left + right
+
+
+def _average(total, count):
+    return (total / count) if total is not None and count else None
+
+
+def _engine_values(snapshot, engine):
+    prefix = snapshot.prefix.get(engine, {})
+    external = snapshot.external.get(engine)
+    prompt = snapshot.prompt.get(engine, {})
+    prompt_tokens = prompt.get("tokens")
+    prompt_count = prompt.get("count")
+    prefix_hits = prefix.get("hits", 0)
+    external_queries = None if external is None else external.get("queries", 0)
+    external_hits = None if external is None else external.get("hits", 0)
+    valid_tokens = _add_optional(prefix_hits, external_queries)
+    hit_tokens = _add_optional(prefix_hits, external_hits)
+    return {
+        "requests": snapshot.requests.get(engine),
+        "prompt_tokens": prompt_tokens,
+        "prompt_count": prompt_count,
+        "avg_prompt": _average(prompt_tokens, prompt_count),
+        "valid_tokens": valid_tokens,
+        "prefix_hits": prefix_hits,
+        "external_queries": external_queries,
+        "external_hits": external_hits,
+        "hit_tokens": hit_tokens,
+    }
+
+
+def _rate(hits, queries):
+    return (hits / queries * 100) if hits is not None and queries else None
+
+
+def build_dashboard_rows(current, baseline):
+    """Build per-engine rows plus an aggregate row for the terminal UI."""
+    engines = sorted(
+        set(current.prefix) | set(current.external),
+        key=engine_sort_key,
+    )
+    rows = []
+    for engine in engines:
+        total = _engine_values(current, engine)
+        previous = _engine_values(baseline, engine)
+        if engine not in baseline.prefix and engine not in baseline.external:
+            previous = {
+                "requests": 0 if total["requests"] is not None else None,
+                "prompt_tokens": (
+                    0 if total["prompt_tokens"] is not None else None
+                ),
+                "prompt_count": 0 if total["prompt_count"] is not None else None,
+                "prefix_hits": 0,
+                "external_queries": (
+                    0 if total["external_queries"] is not None else None
+                ),
+                "external_hits": 0 if total["external_hits"] is not None else None,
+            }
+        window = {
+            key: counter_delta(total[key], previous[key])
+            for key in (
+                "requests",
+                "prompt_tokens",
+                "prompt_count",
+                "prefix_hits",
+                "external_queries",
+                "external_hits",
+            )
+        }
+        window["avg_prompt"] = _average(
+            window["prompt_tokens"], window["prompt_count"]
+        )
+        window["valid_tokens"] = _add_optional(
+            window["prefix_hits"], window["external_queries"]
+        )
+        window["hit_tokens"] = _add_optional(
+            window["prefix_hits"], window["external_hits"]
+        )
+        rows.append({
+            "engine": f"Engine{engine}" if engine.isdigit() else engine,
+            "total_rate": _rate(total["hit_tokens"], total["valid_tokens"]),
+            "window_rate": _rate(window["hit_tokens"], window["valid_tokens"]),
+            "total": total,
+            "window": window,
+        })
+
+    def sum_available(period, key):
+        values = [row[period][key] for row in rows]
+        return None if any(value is None for value in values) else sum(values)
+
+    aggregate_keys = ("valid_tokens", "prefix_hits", "external_hits", "hit_tokens")
+    total_values = {
+        key: sum_available("total", key)
+        for key in aggregate_keys
+    }
+    window_values = {
+        key: sum_available("window", key)
+        for key in aggregate_keys
+    }
+    total_values["requests"] = current.total_requests
+    window_values["requests"] = counter_delta(
+        current.total_requests, baseline.total_requests
+    )
+    total_values["prompt_tokens"] = current.total_prompt_tokens
+    total_values["prompt_count"] = current.total_prompt_count
+    total_values["avg_prompt"] = _average(
+        current.total_prompt_tokens, current.total_prompt_count
+    )
+    window_values["prompt_tokens"] = counter_delta(
+        current.total_prompt_tokens, baseline.total_prompt_tokens
+    )
+    window_values["prompt_count"] = counter_delta(
+        current.total_prompt_count, baseline.total_prompt_count
+    )
+    window_values["avg_prompt"] = _average(
+        window_values["prompt_tokens"], window_values["prompt_count"]
+    )
+    rows.append({
+        "engine": "TOTAL",
+        "total_rate": _rate(total_values["hit_tokens"], total_values["valid_tokens"]),
+        "window_rate": _rate(window_values["hit_tokens"], window_values["valid_tokens"]),
+        "total": total_values,
+        "window": window_values,
+    })
+    return rows
+
+
+def _format_count(value):
+    return "N/A" if value is None else f"{value:,}"
+
+
+def _format_average(value):
+    return "N/A" if value is None else f"{value:,.1f}"
+
+
+def _format_rate(value):
+    return "--" if value is None else f"{value:.2f}%"
+
+
+def _format_pair(total, window, formatter):
+    return f"{formatter(total)} / {formatter(window)}"
+
+
+def render_dashboard(
+    current,
+    baseline,
+    window_seconds,
+    sample_span,
+    refresh_seconds,
+    error=None,
+    recording_path=None,
+):
+    """Render an npu-smi-like, dependency-free terminal table."""
+    headers = [
+        "Engine",
+        "Prompt Tokens T/W",
+        "Prompt Count T/W",
+        "Avg Prompt T/W",
+        "Valid Tokens T/W",
+        "Prefix Hit T/W",
+        "External Hit T/W",
+        "E2E Hit T/W",
+    ]
+    table_rows = []
+    for row in build_dashboard_rows(current, baseline):
+        total = row["total"]
+        window = row["window"]
+        table_rows.append([
+            row["engine"],
+            _format_pair(
+                total["prompt_tokens"], window["prompt_tokens"], _format_count
+            ),
+            _format_pair(total["prompt_count"], window["prompt_count"], _format_count),
+            _format_pair(total["avg_prompt"], window["avg_prompt"], _format_average),
+            _format_pair(total["valid_tokens"], window["valid_tokens"], _format_count),
+            _format_pair(total["prefix_hits"], window["prefix_hits"], _format_count),
+            _format_pair(total["external_hits"], window["external_hits"], _format_count),
+            _format_pair(row["total_rate"], row["window_rate"], _format_rate),
+        ])
+
+    widths = [len(header) for header in headers]
+    for row in table_rows:
+        for index, cell in enumerate(row):
+            widths[index] = max(widths[index], len(cell))
+    widths[0] = min(widths[0], 38)
+
+    def fit(cell, width):
+        if len(cell) <= width:
+            return cell.ljust(width)
+        return (cell[: width - 3] + "...") if width > 3 else cell[:width]
+
+    border = "+" + "+".join("-" * (width + 2) for width in widths) + "+"
+    separator = border
+    lines = [
+        "Happy Infer - End-to-End Prefix Cache Monitor",
+        (
+            f"Updated: {datetime.now().astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}  "
+            f"Window: {format_duration(window_seconds)}  "
+            f"Sampled: {sample_span:.1f}s  "
+            f"Refresh: {format_duration(refresh_seconds)}"
+        ),
+    ]
+    if sample_span + 1e-9 < window_seconds:
+        lines.append("Status: warming up the configured window")
+    if error:
+        lines.append(f"Warning: {error}")
+    lines.extend([
+        "T/W = cumulative total / configured time window; -- = rate unavailable",
+        border,
+        "|" + "|".join(f" {fit(cell, widths[i])} " for i, cell in enumerate(headers)) + "|",
+        border,
+    ])
+    for index, row in enumerate(table_rows):
+        if index == len(table_rows) - 1:
+            lines.append(separator)
+        lines.append(
+            "|" + "|".join(f" {fit(cell, widths[i])} " for i, cell in enumerate(row)) + "|"
+        )
+    lines.extend([
+        border,
+        "Prompt = vllm:request_prompt_tokens_sum/count; Avg Prompt = Tokens / Count.",
+        "N/A means the endpoint metric cannot be attributed safely to an Engine.",
+    ])
+    if recording_path:
+        lines.append(f"Recording samples: {recording_path}")
+    lines.append("Press Ctrl+C to stop and generate the HTML report.")
+    return "\n".join(lines)
+
+
+
+REPORT_METRIC_KEYS = (
+    "prompt_tokens",
+    "prompt_count",
+    "avg_prompt",
+    "valid_tokens",
+    "prefix_hits",
+    "external_queries",
+    "external_hits",
+    "hit_tokens",
+)
+REPORT_COLORS = (
+    "#42c8d7",
+    "#f4b860",
+    "#d789d7",
+    "#7bd9a5",
+    "#8ba7ff",
+    "#ff7f6e",
+    "#b9d45b",
+    "#a991e8",
+)
+
+
+def _copy_report_period(values):
+    return {key: values.get(key) for key in REPORT_METRIC_KEYS}
+
+
+def build_report_sample(
+    current,
+    baseline,
+    captured_at,
+    elapsed_seconds,
+    sample_span,
+):
+    """Convert a metrics snapshot into a JSON-safe process sample."""
+    rows = []
+    for row in build_dashboard_rows(current, baseline):
+        rows.append({
+            "engine": row["engine"],
+            "total_rate": row["total_rate"],
+            "window_rate": row["window_rate"],
+            "total": _copy_report_period(row["total"]),
+            "window": _copy_report_period(row["window"]),
+        })
+    return {
+        "captured_at": captured_at.astimezone().isoformat(timespec="seconds"),
+        "elapsed_seconds": round(elapsed_seconds, 3),
+        "window_span_seconds": round(sample_span, 3),
+        "rows": rows,
+    }
+
+
+def _session_dashboard_rows(first_snapshot, last_snapshot):
+    """Return cumulative totals plus deltas observed during this watch session."""
+    return build_dashboard_rows(last_snapshot, first_snapshot)
+
+
+def render_session_summary(first_snapshot, last_snapshot, duration_seconds):
+    """Render the Ctrl+C summary using session deltas rather than a rolling window."""
+    headers = [
+        "Engine",
+        "Prompt Tokens",
+        "Prompt Count",
+        "Avg Prompt",
+        "Valid Tokens",
+        "Prefix Hit",
+        "External Hit",
+        "E2E Hit",
+    ]
+    table_rows = []
+    for row in _session_dashboard_rows(first_snapshot, last_snapshot):
+        session = row["window"]
+        table_rows.append([
+            row["engine"],
+            _format_count(session["prompt_tokens"]),
+            _format_count(session["prompt_count"]),
+            _format_average(session["avg_prompt"]),
+            _format_count(session["valid_tokens"]),
+            _format_count(session["prefix_hits"]),
+            _format_count(session["external_hits"]),
+            _format_rate(row["window_rate"]),
+        ])
+
+    widths = [len(header) for header in headers]
+    for row in table_rows:
+        for index, cell in enumerate(row):
+            widths[index] = max(widths[index], len(cell))
+
+    border = "+" + "+".join("-" * (width + 2) for width in widths) + "+"
+    lines = [
+        "Happy Infer - Watch Session Summary",
+        f"Observed duration: {format_duration(duration_seconds)}",
+        border,
+        "|" + "|".join(
+            f" {cell.ljust(widths[index])} "
+            for index, cell in enumerate(headers)
+        ) + "|",
+        border,
+    ]
+    for index, row in enumerate(table_rows):
+        if index == len(table_rows) - 1:
+            lines.append(border)
+        lines.append(
+            "|" + "|".join(
+                f" {cell.ljust(widths[column])} "
+                for column, cell in enumerate(row)
+            ) + "|"
+        )
+    lines.extend([border, "Values cover the interval from the first to the last sample."])
+    return "\n".join(lines)
+
+
+def _sample_metric(sample, engine, field, period="window"):
+    for row in sample["rows"]:
+        if row["engine"] != engine:
+            continue
+        if field in ("total_rate", "window_rate"):
+            return row.get(field)
+        return row.get(period, {}).get(field)
+    return None
+
+
+def _compact_axis_value(value):
+    absolute = abs(value)
+    if absolute >= 1_000_000_000:
+        return f"{value / 1_000_000_000:.1f}B"
+    if absolute >= 1_000_000:
+        return f"{value / 1_000_000:.1f}M"
+    if absolute >= 1_000:
+        return f"{value / 1_000:.1f}K"
+    return f"{value:.0f}"
+
+
+def _svg_chart(samples, title, subtitle, series, unit=""):
+    """Render a responsive dependency-free SVG line chart."""
+    width = 1180
+    height = 380
+    left = 72
+    right = 28
+    top = 24
+    bottom = 48
+    plot_width = width - left - right
+    plot_height = height - top - bottom
+
+    all_values = []
+    for sample in samples:
+        for spec in series:
+            value = _sample_metric(
+                sample,
+                spec["engine"],
+                spec["field"],
+                spec.get("period", "window"),
+            )
+            if value is not None:
+                all_values.append(float(value))
+
+    legend = "".join(
+        (
+            '<span class="legend-item">'
+            f'<i style="background:{html.escape(spec["color"])}"></i>'
+            f'{html.escape(spec["label"])}</span>'
+        )
+        for spec in series
+    )
+    if not samples or not all_values:
+        return (
+            '<section class="chart-card">'
+            f'<div class="chart-heading"><div><h2>{html.escape(title)}</h2>'
+            f'<p>{html.escape(subtitle)}</p></div></div>'
+            '<div class="empty-chart">No attributable samples for this metric.</div>'
+            "</section>"
+        )
+
+    x_values = [float(sample["elapsed_seconds"]) for sample in samples]
+    x_min = min(x_values)
+    x_max = max(x_values)
+    x_span = max(x_max - x_min, 1.0)
+    if unit == "%":
+        y_min, y_max = 0.0, 100.0
+    else:
+        y_min = 0.0
+        y_max = max(all_values)
+        if y_max <= 0:
+            y_max = 1.0
+        y_max *= 1.08
+
+    def chart_x(value):
+        return left + ((value - x_min) / x_span) * plot_width
+
+    def chart_y(value):
+        return top + ((y_max - value) / (y_max - y_min)) * plot_height
+
+    svg = [
+        (
+            f'<svg viewBox="0 0 {width} {height}" role="img" '
+            f'aria-label="{html.escape(title)} line chart">'
+        ),
+        '<g class="grid">',
+    ]
+    for index in range(5):
+        ratio = index / 4
+        y = top + ratio * plot_height
+        value = y_max - ratio * (y_max - y_min)
+        label = f"{value:.0f}%" if unit == "%" else _compact_axis_value(value)
+        svg.append(
+            f'<line x1="{left}" y1="{y:.2f}" x2="{width - right}" y2="{y:.2f}" />'
+        )
+        svg.append(
+            f'<text x="{left - 12}" y="{y + 4:.2f}" text-anchor="end">{label}</text>'
+        )
+    svg.append("</g>")
+
+    tick_count = min(6, len(samples))
+    tick_indexes = sorted({
+        round(index * (len(samples) - 1) / max(tick_count - 1, 1))
+        for index in range(tick_count)
+    })
+    svg.append('<g class="x-axis">')
+    for index in tick_indexes:
+        x = chart_x(x_values[index])
+        label = "+" + format_duration(x_values[index] - x_min)
+        svg.append(
+            f'<line x1="{x:.2f}" y1="{height - bottom}" x2="{x:.2f}" y2="{height - bottom + 7}" />'
+        )
+        svg.append(
+            f'<text x="{x:.2f}" y="{height - 18}" text-anchor="middle">{html.escape(label)}</text>'
+        )
+    svg.append("</g>")
+
+    show_points = len(samples) <= 60
+    for spec in series:
+        segments = []
+        current_segment = []
+        points = []
+        for sample, elapsed in zip(samples, x_values):
+            value = _sample_metric(
+                sample,
+                spec["engine"],
+                spec["field"],
+                spec.get("period", "window"),
+            )
+            if value is None:
+                if current_segment:
+                    segments.append(current_segment)
+                    current_segment = []
+                continue
+            point = (chart_x(elapsed), chart_y(float(value)), float(value), sample)
+            current_segment.append(point)
+            points.append(point)
+        if current_segment:
+            segments.append(current_segment)
+
+        color = html.escape(spec["color"])
+        for segment in segments:
+            coordinates = " ".join(f"{x:.2f},{y:.2f}" for x, y, _, _ in segment)
+            svg.append(
+                f'<polyline class="series-line" stroke="{color}" points="{coordinates}" />'
+            )
+        if show_points:
+            for x, y, value, sample in points:
+                display_value = f"{value:.2f}%" if unit == "%" else f"{value:,.1f}"
+                tooltip = (
+                    f'{spec["label"]} | {sample["captured_at"]} | {display_value}'
+                )
+                svg.append(
+                    f'<circle class="series-point" cx="{x:.2f}" cy="{y:.2f}" r="3.4" '
+                    f'fill="{color}"><title>{html.escape(tooltip)}</title></circle>'
+                )
+    svg.append("</svg>")
+    return (
+        '<section class="chart-card">'
+        f'<div class="chart-heading"><div><h2>{html.escape(title)}</h2>'
+        f'<p>{html.escape(subtitle)}</p></div><div class="legend">{legend}</div></div>'
+        + "".join(svg)
+        + "</section>"
+    )
+
+
+
+def _report_engines(samples):
+    engines = []
+    for sample in samples:
+        for row in sample["rows"]:
+            if row["engine"] not in engines:
+                engines.append(row["engine"])
+    return engines
+
+
+def render_html_report(
+    samples,
+    first_snapshot,
+    last_snapshot,
+    endpoints,
+    window_seconds,
+    refresh_seconds,
+    started_at,
+    ended_at,
+    jsonl_name,
+):
+    """Build a self-contained offline HTML report from recorded watch samples."""
+    session_rows = _session_dashboard_rows(first_snapshot, last_snapshot)
+    session_total = session_rows[-1]
+    session_values = session_total["window"]
+    elapsed = max(0.0, samples[-1]["elapsed_seconds"] - samples[0]["elapsed_seconds"])
+    engines = _report_engines(samples)
+
+    hit_series = []
+    for index, engine in enumerate(engines):
+        hit_series.append({
+            "label": engine,
+            "color": "#e8f1f5" if engine == "TOTAL" else REPORT_COLORS[index % len(REPORT_COLORS)],
+            "engine": engine,
+            "field": "window_rate",
+        })
+    average_series = [
+        {
+            "label": engine,
+            "color": "#e8f1f5" if engine == "TOTAL" else REPORT_COLORS[index % len(REPORT_COLORS)],
+            "engine": engine,
+            "field": "avg_prompt",
+        }
+        for index, engine in enumerate(engines)
+    ]
+    token_series = [
+        {"label": "Prompt Tokens", "color": "#8ba7ff", "engine": "TOTAL", "field": "prompt_tokens"},
+        {"label": "Valid Tokens", "color": "#42c8d7", "engine": "TOTAL", "field": "valid_tokens"},
+        {"label": "Prefix Hit", "color": "#7bd9a5", "engine": "TOTAL", "field": "prefix_hits"},
+        {"label": "External Hit", "color": "#f4b860", "engine": "TOTAL", "field": "external_hits"},
+    ]
+    charts = "".join([
+        _svg_chart(
+            samples,
+            "Window E2E hit rate",
+            "Each point is one refresh sample; lines are split when a metric is unavailable.",
+            hit_series,
+            unit="%",
+        ),
+        _svg_chart(
+            samples,
+            "TOTAL token flow per window",
+            "Prompt volume, effective cache lookups, and the two cache hit layers.",
+            token_series,
+        ),
+        _svg_chart(
+            samples,
+            "Average prompt length per window",
+            "Prompt Tokens ? Prompt Count for each Engine and the aggregate.",
+            average_series,
+        ),
+    ])
+
+    summary_rows = []
+    for row in session_rows:
+        values = row["window"]
+        cells = [
+            row["engine"],
+            _format_count(values["prompt_tokens"]),
+            _format_count(values["prompt_count"]),
+            _format_average(values["avg_prompt"]),
+            _format_count(values["valid_tokens"]),
+            _format_count(values["prefix_hits"]),
+            _format_count(values["external_hits"]),
+            _format_rate(row["window_rate"]),
+        ]
+        summary_rows.append(
+            "<tr>" + "".join(f"<td>{html.escape(cell)}</td>" for cell in cells) + "</tr>"
+        )
+
+    final_total_rate = session_rows[-1]["total_rate"]
+    endpoint_text = ", ".join(format_endpoint(*endpoint) for endpoint in endpoints)
+    report_payload = {
+        "metadata": {
+            "started_at": started_at.astimezone().isoformat(timespec="seconds"),
+            "ended_at": ended_at.astimezone().isoformat(timespec="seconds"),
+            "duration_seconds": elapsed,
+            "window_seconds": window_seconds,
+            "refresh_seconds": refresh_seconds,
+            "endpoints": [format_endpoint(*endpoint) for endpoint in endpoints],
+            "raw_samples_file": jsonl_name,
+        },
+        "samples": samples,
+    }
+    embedded_json = json.dumps(
+        report_payload,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).replace("</", "<\\/")
+
+    template = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Happy Infer ? Cache Flight Recorder</title>
+<style>
+:root {
+  color-scheme: dark;
+  --canvas: #09131f;
+  --panel: #102033;
+  --panel-2: #0d1a29;
+  --ink: #e8f1f5;
+  --muted: #8fa6b8;
+  --line: #263c50;
+  --cyan: #42c8d7;
+  --amber: #f4b860;
+  --mint: #7bd9a5;
+  --violet: #8ba7ff;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background:
+    linear-gradient(rgba(66, 200, 215, .035) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(66, 200, 215, .035) 1px, transparent 1px),
+    var(--canvas);
+  background-size: 28px 28px;
+  color: var(--ink);
+  font-family: "Cascadia Code", "IBM Plex Mono", "SFMono-Regular", Consolas, monospace;
+}
+main { width: min(1440px, calc(100% - 40px)); margin: 0 auto; padding: 38px 0 64px; }
+.hero { border-top: 3px solid var(--cyan); padding: 22px 0 24px; }
+.eyebrow { color: var(--cyan); font-size: 12px; letter-spacing: .16em; text-transform: uppercase; }
+h1 { margin: 10px 0 8px; font-size: clamp(30px, 5vw, 64px); line-height: .96; letter-spacing: -.055em; max-width: 920px; }
+.hero p { color: var(--muted); margin: 0; max-width: 880px; line-height: 1.7; }
+.telemetry-ruler {
+  height: 20px;
+  margin-top: 28px;
+  border-bottom: 1px solid var(--line);
+  background: repeating-linear-gradient(90deg, var(--cyan) 0 1px, transparent 1px 22px);
+  opacity: .52;
+}
+.meta-grid, .kpi-grid { display: grid; gap: 12px; }
+.meta-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); margin: 18px 0 12px; }
+.kpi-grid { grid-template-columns: repeat(5, minmax(0, 1fr)); margin-bottom: 24px; }
+.meta, .kpi { background: rgba(16, 32, 51, .92); border: 1px solid var(--line); padding: 15px 16px; min-width: 0; }
+.label { display: block; color: var(--muted); font-size: 11px; letter-spacing: .1em; text-transform: uppercase; margin-bottom: 8px; }
+.value { display: block; font-size: 18px; overflow-wrap: anywhere; }
+.kpi .value { font-size: clamp(21px, 2.7vw, 34px); letter-spacing: -.04em; }
+.kpi.primary { border-color: var(--cyan); box-shadow: inset 3px 0 0 var(--cyan); }
+.section-label { margin: 34px 0 12px; color: var(--amber); font-size: 12px; letter-spacing: .14em; text-transform: uppercase; }
+.chart-card { background: rgba(16, 32, 51, .94); border: 1px solid var(--line); margin-bottom: 14px; padding: 20px 20px 12px; }
+.chart-heading { display: flex; justify-content: space-between; gap: 24px; align-items: flex-start; margin-bottom: 10px; }
+h2 { margin: 0 0 6px; font-size: 18px; letter-spacing: -.02em; }
+.chart-heading p { color: var(--muted); margin: 0; font-size: 12px; line-height: 1.5; }
+.legend { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px 16px; max-width: 60%; }
+.legend-item { color: var(--muted); font-size: 11px; white-space: nowrap; }
+.legend-item i { display: inline-block; width: 18px; height: 3px; margin: 0 7px 3px 0; }
+svg { display: block; width: 100%; height: auto; overflow: visible; }
+.grid line { stroke: var(--line); stroke-width: 1; stroke-dasharray: 3 6; }
+.grid text, .x-axis text { fill: var(--muted); font-size: 11px; }
+.x-axis line { stroke: var(--line); }
+.series-line { fill: none; stroke-width: 2.4; vector-effect: non-scaling-stroke; }
+.series-point { stroke: var(--panel); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+.empty-chart { min-height: 220px; display: grid; place-items: center; color: var(--muted); border: 1px dashed var(--line); }
+.table-shell { border: 1px solid var(--line); overflow-x: auto; background: rgba(13, 26, 41, .96); }
+table { width: 100%; border-collapse: collapse; min-width: 980px; }
+th, td { padding: 13px 15px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
+th { color: var(--cyan); font-size: 11px; letter-spacing: .06em; text-transform: uppercase; background: #12263a; }
+td { font-size: 13px; }
+tbody tr:last-child td { border-top: 2px solid var(--cyan); color: #fff; font-weight: 700; }
+details { margin-top: 14px; border: 1px solid var(--line); background: rgba(13, 26, 41, .96); }
+summary { cursor: pointer; color: var(--cyan); padding: 14px 16px; }
+pre { max-height: 420px; overflow: auto; margin: 0; padding: 16px; border-top: 1px solid var(--line); color: #bcd0dc; font-size: 11px; }
+footer { margin-top: 28px; padding-top: 16px; border-top: 1px solid var(--line); color: var(--muted); font-size: 11px; line-height: 1.7; }
+@media (max-width: 900px) {
+  main { width: min(100% - 24px, 1440px); padding-top: 22px; }
+  .meta-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .chart-heading { display: block; }
+  .legend { justify-content: flex-start; max-width: none; margin-top: 12px; }
+}
+@media (max-width: 520px) {
+  .meta-grid, .kpi-grid { grid-template-columns: 1fr; }
+  h1 { font-size: 34px; }
+}
+@media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto !important; } }
+</style>
+</head>
+<body>
+<main>
+  <header class="hero">
+    <span class="eyebrow">Happy Infer / cache telemetry</span>
+    <h1>Cache flight recorder</h1>
+    <p>A complete trace from the first successful sample to Ctrl+C. Window lines show how cache behavior changed; the summary table shows the net work observed during this monitoring session.</p>
+    <div class="telemetry-ruler" aria-hidden="true"></div>
+  </header>
+
+  <section class="meta-grid" aria-label="Session metadata">
+    <div class="meta"><span class="label">Started</span><span class="value">__STARTED_AT__</span></div>
+    <div class="meta"><span class="label">Ended</span><span class="value">__ENDED_AT__</span></div>
+    <div class="meta"><span class="label">Window / refresh</span><span class="value">__WINDOW__ / __REFRESH__</span></div>
+    <div class="meta"><span class="label">Endpoints</span><span class="value">__ENDPOINTS__</span></div>
+  </section>
+
+  <section class="kpi-grid" aria-label="Session summary">
+    <div class="kpi primary"><span class="label">Session E2E hit</span><span class="value">__SESSION_RATE__</span></div>
+    <div class="kpi"><span class="label">Valid tokens</span><span class="value">__VALID_TOKENS__</span></div>
+    <div class="kpi"><span class="label">Average prompt</span><span class="value">__AVG_PROMPT__</span></div>
+    <div class="kpi"><span class="label">Prompt count</span><span class="value">__PROMPT_COUNT__</span></div>
+    <div class="kpi"><span class="label">Samples / duration</span><span class="value">__SAMPLES__ / __DURATION__</span></div>
+  </section>
+
+  <div class="section-label">01 ? Process trace</div>
+  __CHARTS__
+
+  <div class="section-label">02 ? Session delta summary</div>
+  <div class="table-shell">
+    <table>
+      <thead><tr><th>Engine</th><th>Prompt Tokens</th><th>Prompt Count</th><th>Avg Prompt</th><th>Valid Tokens</th><th>Prefix Hit</th><th>External Hit</th><th>E2E Hit</th></tr></thead>
+      <tbody>__SUMMARY_ROWS__</tbody>
+    </table>
+  </div>
+
+  <details>
+    <summary>Inspect embedded process data</summary>
+    <pre id="raw-data"></pre>
+  </details>
+  <script id="report-data" type="application/json">__REPORT_JSON__</script>
+  <script>
+    const report = JSON.parse(document.getElementById('report-data').textContent);
+    document.getElementById('raw-data').textContent = JSON.stringify(report, null, 2);
+  </script>
+  <footer>
+    Final cumulative E2E hit: __FINAL_TOTAL_RATE__ ? Raw append-only samples: __JSONL_NAME__<br>
+    Session values are counter deltas between the first and final successful sample. Window charts use the configured rolling window and preserve counter-reset handling.
+  </footer>
+</main>
+</body>
+</html>
+"""
+    replacements = {
+        "__STARTED_AT__": html.escape(started_at.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")),
+        "__ENDED_AT__": html.escape(ended_at.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")),
+        "__WINDOW__": html.escape(format_duration(window_seconds)),
+        "__REFRESH__": html.escape(format_duration(refresh_seconds)),
+        "__ENDPOINTS__": html.escape(endpoint_text),
+        "__SESSION_RATE__": html.escape(_format_rate(session_total["window_rate"])),
+        "__VALID_TOKENS__": html.escape(_format_count(session_values["valid_tokens"])),
+        "__AVG_PROMPT__": html.escape(_format_average(session_values["avg_prompt"])),
+        "__PROMPT_COUNT__": html.escape(_format_count(session_values["prompt_count"])),
+        "__SAMPLES__": str(len(samples)),
+        "__DURATION__": html.escape(format_duration(elapsed)),
+        "__CHARTS__": charts,
+        "__SUMMARY_ROWS__": "".join(summary_rows),
+        "__REPORT_JSON__": embedded_json,
+        "__FINAL_TOTAL_RATE__": html.escape(_format_rate(final_total_rate)),
+        "__JSONL_NAME__": html.escape(jsonl_name),
+    }
+    for marker, value in replacements.items():
+        template = template.replace(marker, value)
+    return template
+
+
+class WatchReportRecorder:
+    """Append successful watch samples and produce the final HTML report."""
+
+    def __init__(self, report_dir, endpoints, window_seconds, refresh_seconds):
+        self.report_dir = Path(report_dir)
+        self.endpoints = list(endpoints)
+        self.window_seconds = window_seconds
+        self.refresh_seconds = refresh_seconds
+        self.started_at = datetime.now().astimezone()
+        self.started_monotonic = time.monotonic()
+        stamp = self.started_at.strftime("%Y%m%d-%H%M%S")
+        basename = f"happy-infer-hit-rate-{stamp}-{os.getpid()}"
+        self.jsonl_path = self.report_dir / f"{basename}.jsonl"
+        self.html_path = self.report_dir / f"{basename}.html"
+        self.samples = []
+        self.first_snapshot = None
+        self.last_snapshot = None
+        self.report_dir.mkdir(parents=True, exist_ok=True)
+        self.jsonl_path.write_text("", encoding="utf-8")
+
+    def record(self, snapshot, baseline, sampled_at, sample_span):
+        captured_at = datetime.now().astimezone()
+        sample = build_report_sample(
+            snapshot,
+            baseline,
+            captured_at,
+            max(0.0, sampled_at - self.started_monotonic),
+            sample_span,
+        )
+        with self.jsonl_path.open("a", encoding="utf-8", newline="\n") as file:
+            file.write(
+                json.dumps(sample, ensure_ascii=False, separators=(",", ":")) + "\n"
+            )
+        if self.first_snapshot is None:
+            self.first_snapshot = snapshot
+        self.last_snapshot = snapshot
+        self.samples.append(sample)
+
+    def finish(self):
+        if not self.samples:
+            return None
+        ended_at = datetime.now().astimezone()
+        report = render_html_report(
+            self.samples,
+            self.first_snapshot,
+            self.last_snapshot,
+            self.endpoints,
+            self.window_seconds,
+            self.refresh_seconds,
+            self.started_at,
+            ended_at,
+            self.jsonl_path.name,
+        )
+        self.html_path.write_text(report, encoding="utf-8")
+        return self.html_path
+def select_window_baseline(history, now, window_seconds):
+    """Keep the sampled baseline closest to the requested window boundary."""
+    target = now - window_seconds
+    while (
+        len(history) > 1
+        and abs(history[1][0] - target) <= abs(history[0][0] - target)
+    ):
+        history.popleft()
+    return history[0]
+
+
+def run_watch(endpoints, window_seconds, refresh_seconds, report_dir=Path("hit_rate_reports")):
+    history = deque()
+    last_snapshot = None
+    last_baseline = None
+    last_span = 0.0
+    report_error = None
+    try:
+        recorder = WatchReportRecorder(
+            report_dir,
+            endpoints,
+            window_seconds,
+            refresh_seconds,
+        )
+        recording_active = True
+    except OSError as exc:
+        recorder = None
+        recording_active = False
+        report_error = f"cannot initialize report recording: {exc}"
+
+    interactive = sys.stdout.isatty()
+    if interactive:
+        sys.stdout.write("\033[?25l")
+        sys.stdout.flush()
+
+    try:
+        while True:
+            started = time.monotonic()
+            error = None
+            try:
+                snapshot = collect_metrics_snapshot(endpoints, quiet=True)
+                sampled_at = time.monotonic()
+                history.append((sampled_at, snapshot))
+                baseline_at, baseline = select_window_baseline(
+                    history, sampled_at, window_seconds
+                )
+                last_snapshot = snapshot
+                last_baseline = baseline
+                last_span = sampled_at - baseline_at
+                if recording_active:
+                    try:
+                        recorder.record(
+                            snapshot,
+                            baseline,
+                            sampled_at,
+                            last_span,
+                        )
+                    except OSError as exc:
+                        recording_active = False
+                        report_error = f"sample recording stopped: {exc}"
+            except MetricsFetchError as exc:
+                error = str(exc)
+
+            warnings = [warning for warning in (error, report_error) if warning]
+            display_error = " | ".join(warnings) or None
+            if last_snapshot is None:
+                frame = (
+                    "Happy Infer - End-to-End Prefix Cache Monitor\n"
+                    f"Error: {display_error}\n"
+                    f"Retrying in {format_duration(refresh_seconds)}; Ctrl+C to exit."
+                )
+            else:
+                frame = render_dashboard(
+                    last_snapshot,
+                    last_baseline,
+                    window_seconds,
+                    last_span,
+                    refresh_seconds,
+                    error=display_error,
+                    recording_path=(
+                        recorder.jsonl_path if recorder and recording_active else None
+                    ),
+                )
+
+            if interactive:
+                sys.stdout.write("\033[2J\033[H")
+            print(frame, flush=True)
+            sleep_for = max(0.0, refresh_seconds - (time.monotonic() - started))
+            time.sleep(sleep_for)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if interactive:
+            sys.stdout.write("\033[?25h\n")
+            sys.stdout.flush()
+
+    if recorder and recorder.samples:
+        duration = max(
+            0.0,
+            recorder.samples[-1]["elapsed_seconds"]
+            - recorder.samples[0]["elapsed_seconds"],
+        )
+        print(
+            render_session_summary(
+                recorder.first_snapshot,
+                recorder.last_snapshot,
+                duration,
+            )
+        )
+        try:
+            html_path = recorder.finish()
+        except OSError as exc:
+            print(f"HTML report generation failed: {exc}", file=sys.stderr)
+            print(f"Raw process samples: {recorder.jsonl_path}")
+            return None
+        print(f"HTML report: {html_path}")
+        print(f"Raw process samples: {recorder.jsonl_path}")
+        return html_path
+
+    if report_error:
+        print(f"No HTML report generated: {report_error}", file=sys.stderr)
+    else:
+        print("No successful samples; no HTML report generated.", file=sys.stderr)
+    return None
 def build_parser():
     parser = argparse.ArgumentParser(description="vLLM Prefix Cache 命中率统计（支持增量模式）")
     parser.add_argument('-H', '--host', default='localhost', help='vLLM 服务地址，默认 localhost')
@@ -417,6 +1586,32 @@ def build_parser():
     parser.add_argument('--inc', '--incremental', dest='incremental', action='store_true', help='增量模式：与上次运行结果做差，计算本次 benchmark 的命中率')
     parser.add_argument('-c', '--cache-file', default='.vllm_metrics_cache.json', help='增量模式下缓存文件路径，默认 .vllm_metrics_cache.json')
     parser.add_argument('--reset', '--reset-cache', dest='reset_cache', action='store_true', help='重置缓存（仅增量模式有效）')
+    parser.add_argument(
+        "--watch",
+        action="store_true",
+        help="终端可视化监控模式，持续刷新累计值和时间窗口值",
+    )
+    parser.add_argument(
+        "--window",
+        type=parse_duration,
+        default=5.0,
+        metavar="DURATION",
+        help="命中率时间窗口，支持 500ms/5s/1m，默认 5s",
+    )
+    parser.add_argument(
+        "--refresh",
+        type=parse_duration,
+        default=5.0,
+        metavar="DURATION",
+        help="可视化刷新间隔，默认 5s",
+    )
+    parser.add_argument(
+        "--report-dir",
+        type=Path,
+        default=Path("hit_rate_reports"),
+        metavar="DIR",
+        help="watch 过程数据和 HTML 汇总报告目录，默认 hit_rate_reports",
+    )
     return parser
 
 
@@ -425,6 +1620,10 @@ def main():
     args = parser.parse_args()
     if args.proxy_config and args.endpoints:
         parser.error("--config 不能与 --endpoint 同时使用")
+    if args.watch and (args.incremental or args.reset_cache):
+        parser.error("--watch 不能与 --incremental/--reset 同时使用")
+    if args.watch and args.refresh > args.window:
+        parser.error("--refresh 不能大于 --window，否则无法计算该时间窗口")
 
     if args.proxy_config:
         try:
@@ -437,7 +1636,14 @@ def main():
     if len(endpoints) != len(set(endpoints)):
         parser.error("发现重复的 P 实例地址")
 
-    curr_prefix, curr_external = collect_metrics(endpoints)
+    if args.watch:
+        run_watch(endpoints, args.window, args.refresh, args.report_dir)
+        return
+
+    try:
+        curr_prefix, curr_external = collect_metrics(endpoints)
+    except MetricsFetchError as exc:
+        parser.exit(1, f"错误: {exc}\n")
 
     if not args.incremental:
         print_stats(curr_prefix, "========== Prefix Cache ==========")

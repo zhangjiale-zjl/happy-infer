@@ -1,0 +1,258 @@
+import unittest
+from collections import deque
+from datetime import datetime, timezone
+
+from collect_e2e_hit_rate.collect_e2e_hit_rate import (
+    MetricsSnapshot,
+    build_dashboard_rows,
+    build_report_sample,
+    counter_delta,
+    parse_duration,
+    parse_metrics,
+    parse_prompt_token_stats,
+    parse_request_counts,
+    render_dashboard,
+    render_html_report,
+    render_session_summary,
+    select_window_baseline,
+)
+
+
+class TestPrometheusParsing(unittest.TestCase):
+    def test_engine_label_can_appear_after_other_labels(self):
+        text = '\n'.join([
+            'vllm:prefix_cache_queries{model_name="qwen",engine="2"} 100',
+            'vllm:prefix_cache_hits{model_name="qwen",engine="2"} 40',
+        ])
+        prefix, _ = parse_metrics(text)
+        self.assertEqual(prefix["2"], {"queries": 100, "hits": 40})
+
+    def test_request_count_is_attributed_for_a_single_engine(self):
+        text = '\n'.join([
+            'vllm:request_success_total{finished_reason="stop"} 3',
+            'vllm:request_success_total{finished_reason="length"} 2',
+        ])
+        by_engine, total = parse_request_counts(text, {"0"})
+        self.assertEqual(by_engine, {"0": 5})
+        self.assertEqual(total, 5)
+
+    def test_unlabelled_request_count_is_not_split_across_engines(self):
+        text = 'vllm:request_success_total{finished_reason="stop"} 5'
+        by_engine, total = parse_request_counts(text, {"0", "1"})
+        self.assertEqual(by_engine, {})
+        self.assertEqual(total, 5)
+
+    def test_engine_labelled_request_count_is_aggregated(self):
+        text = '\n'.join([
+            'vllm:request_success_total{model="qwen",engine="0",finished_reason="stop"} 4',
+            'vllm:request_success_total{model="qwen",engine="1",finished_reason="stop"} 6',
+        ])
+        by_engine, total = parse_request_counts(text, {"0", "1"})
+        self.assertEqual(by_engine, {"0": 4, "1": 6})
+        self.assertEqual(total, 10)
+
+
+    def test_prompt_histogram_is_attributed_for_a_single_engine(self):
+        text = '\n'.join([
+            'vllm:request_prompt_tokens_sum{model_name="qwen"} 12000',
+            'vllm:request_prompt_tokens_count{model_name="qwen"} 10',
+        ])
+        by_engine, total_tokens, total_count = parse_prompt_token_stats(text, {"0"})
+        self.assertEqual(by_engine, {"0": {"tokens": 12000, "count": 10}})
+        self.assertEqual(total_tokens, 12000)
+        self.assertEqual(total_count, 10)
+
+    def test_prompt_histogram_is_not_split_across_engines(self):
+        text = '\n'.join([
+            'vllm:request_prompt_tokens_sum{model_name="qwen"} 12000',
+            'vllm:request_prompt_tokens_count{model_name="qwen"} 10',
+        ])
+        by_engine, total_tokens, total_count = parse_prompt_token_stats(
+            text, {"0", "1"}
+        )
+        self.assertEqual(by_engine, {})
+        self.assertEqual(total_tokens, 12000)
+        self.assertEqual(total_count, 10)
+
+class TestDashboard(unittest.TestCase):
+    @staticmethod
+    def snapshot(prefix_hits, external_queries, external_hits, requests):
+        return MetricsSnapshot(
+            prefix={"0": {"queries": 999, "hits": prefix_hits}},
+            external={"0": {"queries": external_queries, "hits": external_hits}},
+            requests={"0": requests},
+            total_requests=requests,
+        )
+
+    def test_total_and_window_values(self):
+        baseline = self.snapshot(20, 80, 40, 10)
+        current = self.snapshot(50, 150, 90, 15)
+        rows = build_dashboard_rows(current, baseline)
+
+        engine = rows[0]
+        self.assertEqual(engine["total"]["valid_tokens"], 200)
+        self.assertEqual(engine["window"]["valid_tokens"], 100)
+        self.assertEqual(engine["window"]["requests"], 5)
+        self.assertAlmostEqual(engine["total_rate"], 70.0)
+        self.assertAlmostEqual(engine["window_rate"], 80.0)
+
+        total = rows[-1]
+        self.assertEqual(total["engine"], "TOTAL")
+        self.assertAlmostEqual(total["window_rate"], 80.0)
+
+    def test_counter_reset_uses_current_value(self):
+        self.assertEqual(counter_delta(3, 100), 3)
+
+    def test_component_counter_reset_does_not_corrupt_window_sum(self):
+        baseline = self.snapshot(100, 50, 25, 10)
+        current = self.snapshot(3, 200, 30, 12)
+        engine = build_dashboard_rows(current, baseline)[0]
+        self.assertEqual(engine["window"]["valid_tokens"], 153)
+        self.assertEqual(engine["window"]["hit_tokens"], 8)
+
+    def test_missing_external_metrics_do_not_report_false_e2e_rate(self):
+        snapshot = MetricsSnapshot(
+            prefix={"0": {"queries": 100, "hits": 50}},
+            external={},
+            requests={"0": 5},
+            total_requests=5,
+        )
+        rows = build_dashboard_rows(snapshot, snapshot)
+        self.assertIsNone(rows[0]["total"]["valid_tokens"])
+        self.assertIsNone(rows[0]["total_rate"])
+        self.assertIsNone(rows[-1]["total_rate"])
+
+    def test_prompt_length_total_and_window_values(self):
+        baseline = MetricsSnapshot(
+            prefix={"0": {"queries": 100, "hits": 20}},
+            external={"0": {"queries": 80, "hits": 40}},
+            requests={"0": 10},
+            total_requests=10,
+            prompt={"0": {"tokens": 10000, "count": 10}},
+            total_prompt_tokens=10000,
+            total_prompt_count=10,
+        )
+        current = MetricsSnapshot(
+            prefix={"0": {"queries": 200, "hits": 50}},
+            external={"0": {"queries": 150, "hits": 90}},
+            requests={"0": 15},
+            total_requests=15,
+            prompt={"0": {"tokens": 18000, "count": 15}},
+            total_prompt_tokens=18000,
+            total_prompt_count=15,
+        )
+        rows = build_dashboard_rows(current, baseline)
+        engine = rows[0]
+        self.assertEqual(engine["window"]["prompt_tokens"], 8000)
+        self.assertEqual(engine["window"]["prompt_count"], 5)
+        self.assertEqual(engine["total"]["avg_prompt"], 1200)
+        self.assertEqual(engine["window"]["avg_prompt"], 1600)
+        self.assertEqual(rows[-1]["window"]["avg_prompt"], 1600)
+
+    def test_renderer_contains_engine_and_total_rows(self):
+        baseline = self.snapshot(20, 80, 40, 10)
+        current = self.snapshot(50, 150, 90, 15)
+        output = render_dashboard(current, baseline, 5.0, 5.0, 5.0)
+        self.assertIn("Engine0", output)
+        self.assertIn("TOTAL", output)
+        self.assertIn("Avg Prompt T/W", output)
+        self.assertIn("Prompt Tokens T/W", output)
+        self.assertIn("Prompt Count T/W", output)
+        self.assertNotIn("Requests T/W", output)
+        header = next(line for line in output.splitlines() if line.startswith("| Engine"))
+        expected_order = [
+            "Prompt Tokens T/W",
+            "Prompt Count T/W",
+            "Avg Prompt T/W",
+            "Valid Tokens T/W",
+            "Prefix Hit T/W",
+            "External Hit T/W",
+            "E2E Hit T/W",
+        ]
+        positions = [header.index(column) for column in expected_order]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("70.00% / 80.00%", output)
+        self.assertIn("200 / 100", output)
+
+    def test_window_baseline_uses_closest_sample_before_boundary(self):
+        history = deque([(0.0, "zero"), (5.0, "five"), (10.0, "ten")])
+        timestamp, value = select_window_baseline(history, 12.0, 6.0)
+        self.assertEqual((timestamp, value), (5.0, "five"))
+
+
+    def test_report_sample_retains_window_process_values(self):
+        baseline = self.snapshot(20, 80, 40, 10)
+        current = self.snapshot(50, 150, 90, 15)
+        sample = build_report_sample(
+            current,
+            baseline,
+            datetime(2026, 7, 28, 10, 0, tzinfo=timezone.utc),
+            5.0,
+            5.0,
+        )
+        engine = next(row for row in sample["rows"] if row["engine"] == "Engine0")
+        self.assertEqual(engine["window"]["valid_tokens"], 100)
+        self.assertEqual(engine["window"]["prefix_hits"], 30)
+        self.assertEqual(engine["window"]["external_hits"], 50)
+        self.assertAlmostEqual(engine["window_rate"], 80.0)
+        self.assertEqual(sample["elapsed_seconds"], 5.0)
+
+    def test_ctrl_c_summary_uses_first_to_last_sample_delta(self):
+        baseline = self.snapshot(20, 80, 40, 10)
+        current = self.snapshot(50, 150, 90, 15)
+        output = render_session_summary(baseline, current, 5.0)
+        self.assertIn("Watch Session Summary", output)
+        self.assertIn("Engine0", output)
+        self.assertIn("80.00%", output)
+        self.assertIn("Values cover the interval", output)
+
+    def test_html_report_embeds_charts_summary_and_raw_process_data(self):
+        first = MetricsSnapshot(
+            prefix={"0": {"queries": 100, "hits": 20}},
+            external={"0": {"queries": 80, "hits": 40}},
+            requests={"0": 10},
+            total_requests=10,
+            prompt={"0": {"tokens": 10000, "count": 10}},
+            total_prompt_tokens=10000,
+            total_prompt_count=10,
+        )
+        last = MetricsSnapshot(
+            prefix={"0": {"queries": 200, "hits": 50}},
+            external={"0": {"queries": 150, "hits": 90}},
+            requests={"0": 15},
+            total_requests=15,
+            prompt={"0": {"tokens": 18000, "count": 15}},
+            total_prompt_tokens=18000,
+            total_prompt_count=15,
+        )
+        started = datetime(2026, 7, 28, 10, 0, tzinfo=timezone.utc)
+        samples = [
+            build_report_sample(first, first, started, 0.0, 0.0),
+            build_report_sample(last, first, started, 5.0, 5.0),
+        ]
+        report = render_html_report(
+            samples,
+            first,
+            last,
+            [("localhost", 8000)],
+            5.0,
+            5.0,
+            started,
+            datetime(2026, 7, 28, 10, 0, 5, tzinfo=timezone.utc),
+            "session.jsonl",
+        )
+        self.assertIn("<!doctype html>", report)
+        self.assertIn("Window E2E hit rate", report)
+        self.assertGreaterEqual(report.count("<svg"), 3)
+        self.assertIn("80.00%", report)
+        self.assertIn("session.jsonl", report)
+        self.assertIn('id="report-data"', report)
+class TestDuration(unittest.TestCase):
+    def test_duration_units(self):
+        self.assertEqual(parse_duration("500ms"), 0.5)
+        self.assertEqual(parse_duration("5s"), 5.0)
+        self.assertEqual(parse_duration("1.5m"), 90.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

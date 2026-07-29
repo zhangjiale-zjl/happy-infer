@@ -28,25 +28,34 @@
 
 ```bash
 # 累积模式（单次统计，不保存状态）
-python cache_hit_rate.py -H localhost -p 8000
+python collect_e2e_hit_rate.py -H localhost -p 8000
 
 # 增量模式（首次运行会建立基线，第二次开始计算增量）
-python cache_hit_rate.py -H localhost -p 8000 --incremental
+python collect_e2e_hit_rate.py -H localhost -p 8000 --incremental
 
 # 增量模式并指定缓存文件
-python cache_hit_rate.py -H 192.168.1.100 -p 8080 --inc -c my_cache.json
+python collect_e2e_hit_rate.py -H 192.168.1.100 -p 8080 --inc -c my_cache.json
 
 # 重置缓存（清除已有基线，重新开始）
-python cache_hit_rate.py -H localhost -p 8000 --incremental --reset
+python collect_e2e_hit_rate.py -H localhost -p 8000 --incremental --reset
 
 # 多个独立 DP Engine（--endpoint/-e 可重复指定）
-python cache_hit_rate.py \
+python collect_e2e_hit_rate.py \
   --endpoint 10.0.0.1:8000 \
   --endpoint 10.0.0.2:8001 \
   --endpoint 10.0.0.3:9000
 
 # 从指定文件中的 Proxy 启动命令解析 P 实例（不统计 D 实例）
-python cache_hit_rate.py --config .\start_proxy.sh
+python collect_e2e_hit_rate.py --config .\start_proxy.sh
+
+# npu-smi 风格终端仪表盘（5s 窗口、5s 刷新）
+python collect_e2e_hit_rate.py -H localhost -p 8000 --watch
+
+# 10s 统计窗口，每 5s 刷新；时间支持 ms/s/m/h
+python collect_e2e_hit_rate.py --config .\start_proxy.sh --watch --window 10s --refresh 5s
+
+# 自定义过程数据和 HTML 报告目录；Ctrl+C 后自动输出汇总报告
+python collect_e2e_hit_rate.py --watch --report-dir .\reports
 ```
 
 ### 参数说明
@@ -60,6 +69,44 @@ python cache_hit_rate.py --config .\start_proxy.sh
 | `--reset` | `--reset-cache` | flag | `False`                    | 重置缓存，将当前 metrics 保存为基线                              |
 | `-e`      | `--endpoint`    | str  | 无                         | vLLM `HOST:PORT`，可重复指定；设置后忽略 `-H/-p`                  |
 | 无        | `--config`       | path | 无                       | 包含 Proxy 启动命令的文件；支持相对路径，解析 P 实例配置             |
+| 无        | `--watch`        | flag | `False`                 | 启动持续刷新的终端可视化仪表盘                                  |
+| 无        | `--window`       | duration | `5s`                 | 窗口命中率周期，支持 `500ms`、`10s`、`1m`、`1h`              |
+| 无        | `--refresh`      | duration | `5s`                 | 仪表盘刷新间隔；必须小于或等于窗口周期                             |
+| 无        | `--report-dir`   | path | `hit_rate_reports`       | `--watch` 过程数据与 Ctrl+C 汇总 HTML 的输出目录                 |
+
+### 可视化字段与计算方式
+
+仪表盘每行对应一个 Engine，最后一行 `TOTAL` 按 token 汇总后再计算命中率，不会对各 Engine 百分比做简单平均。所有统计列均以 `累计值 / 窗口值（T/W）` 展示：
+
+- `Prompt Tokens T/W`：请求 Prompt token 总量，读取 `vllm:request_prompt_tokens_sum`。
+- `Prompt Count T/W`：Prompt 长度直方图的样本数，读取 `vllm:request_prompt_tokens_count`。
+- `Avg Prompt T/W`：平均 Prompt 长度，计算为 `Prompt Tokens / Prompt Count`；因此同一统计周期内严格满足 `Prompt Count × Avg Prompt = Prompt Tokens`（显示值会因小数舍入存在微小误差）。
+- `Valid Tokens T/W`：有效查询 token 数，计算为 `prefix_hits + external_queries`。
+- `Prefix Hit T/W`：本地 Prefix Cache 命中 token 数。
+- `External Hit T/W`：External Prefix Cache 命中 token 数。
+- `E2E Hit T/W`：端到端命中率，计算为 `(prefix_hits + external_hits) / (prefix_hits + external_queries)`。
+
+Prompt 直方图只在指标带 `engine` 标签或端点仅包含一个 Engine 时归属到 Engine 行；否则 Engine 行显示 `N/A`，`TOTAL` 行保留端点汇总。
+
+若某个 Engine 未暴露 External Prefix Cache 指标，端到端公式无法成立，该行的有效 token 显示 `N/A`、命中率显示 `--`，不会误报为 100%。
+
+窗口统计保存在进程内存中，不写缓存文件。窗口大于刷新间隔（例如 `--window 10s --refresh 5s`）时会保留多份采样快照；刚启动、尚未积累完整窗口时显示 `warming up`。若 vLLM 重启导致 counter 归零，窗口增量会自动按新进程当前值重新计算。
+
+### 过程数据与 Ctrl+C 汇总报告
+
+窗口计算快照仍保存在进程内存中；此外，`--watch` 每次成功刷新时会向报告目录追加一条 JSONL 过程记录。记录包括采样时间、运行时长、实际窗口跨度，以及每个 Engine 和 `TOTAL` 的累计值、窗口值和命中率。抓取失败不会写入伪造样本，下一次成功刷新后继续记录。
+
+按 `Ctrl+C` 后会执行两项收尾动作：
+
+1. 在终端输出本次监控区间汇总。区间值按“最后一个成功样本 - 第一个成功样本”计算，并沿用 counter 重置保护逻辑。
+2. 在 `--report-dir` 生成同名 `.html` 和 `.jsonl` 文件。HTML 是可离线打开的单文件报告，不依赖 CDN 或第三方 Python 包。
+
+HTML 报告包含：
+
+- 各 Engine 与 `TOTAL` 的窗口 E2E 命中率折线；
+- `TOTAL` 的 Prompt Tokens、Valid Tokens、Prefix Hit、External Hit 窗口趋势；
+- 各 Engine 的窗口平均 Prompt 长度折线；
+- 本次监控区间的 Engine 汇总表、最终累计命中率和内嵌原始采样数据。
 
 ## 输出示例
 
