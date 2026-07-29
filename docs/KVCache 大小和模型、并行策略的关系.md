@@ -154,11 +154,6 @@ DeepSeek-V4-Flash = 43 × 128 × 512 × 2 = 5.375 MiB
 
 > **口径说明**：以上使用 vLLM 官方附录的 BF16 理论口径。官方推荐部署通常对主注意力缓存使用 FP8、对 Indexer 缓存使用 FP4，因此实际缓存会更小；运行时的量化 scale、对齐填充和 compressor rolling state 不计入表中的理论 `kv_block_size`。DeepSeek-V4 的共享 KV 和 Indexer 缓存不按 TP 切分，因此这里的值是每个 rank 的完整副本。
 
-参考：
-
-- [vLLM 官方：DeepSeek V4 的缓存布局、统一 256-token 逻辑块与 BF16 算例](https://vllm.ai/blog/2026-04-24-deepseek-v4)
-- [DeepSeek-V4-Pro 官方配置](https://huggingface.co/deepseek-ai/DeepSeek-V4-Pro/blob/main/config.json) / [DeepSeek-V4-Flash 官方配置](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/main/config.json)
-
 ## 不同并行策略对 KV Cache 大小的影响（以 page_first 为例）
 
 下表讨论的是**每个 rank 实际常驻的 KV 负载**。设 `C_token` 为未切分模型每 token 的缓存字节数，`B` 为该 rank 负责的 token 数。
@@ -172,25 +167,23 @@ DeepSeek-V4-Flash = 43 × 128 × 512 × 2 = 5.375 MiB
 | **SP** | 通常切激活，不切推理持久 KV | 通常仍为 `C_token × B` | 训练 SP 不能直接套用到推理 KV；是否切 KV 取决于后端实现 |
 | **CP** | 按上下文 token 切分 | 理想情况下约 `C_token × B / CP` | 还需考虑边界重叠、元数据、通信缓冲与后端是否真正分片持久 KV |
 
-> 本文后面的 KVCache.AI 对照表给出**未分片的完整逻辑缓存**，不是任意 TP/PP 配置下的 `per_rank`。换算到每 rank 时必须根据实际后端的 KV 头复制、层切分和上下文切分方式处理。DeepSeek-V4 的官方共享 KV/Indexer 布局在 TP ranks 间复制，其 256-token 逻辑块可直接视为 per-rank 增量。
+> 下表给出未分片的完整逻辑缓存，不是任意 TP/PP 配置下的 `per_rank`。换算到每 rank 时必须根据实际后端的 KV 头复制、层切分和上下文切分方式处理。DeepSeek-V4 的官方共享 KV/Indexer 布局在 TP ranks 间复制，其 256-token 逻辑块可直接视为 per-rank 增量。
 
-## KVCache.AI 模型对照表（BF16，128 tokens，1 sequence）
+## 常见模型 KV Cache 大小
 
-以下 53 个条目逐一按 [KVCache.AI KV Cache Size Calculator](https://kvcache.ai/tools/kv-cache-size-calculator/) 当前记录重算。统一输入为 `tokens = 128`、`sequences = 1`、KV/Indexer 精度为 BF16/FP16；结果是**未做 TP/PP/CP 分片的完整逻辑缓存**。Draft/MTP cache 不计；Qwen 可选 linear-attention state 不计；Kimi-K3 行则按计算器默认包含固定 KDA active state。
+以下模型统一使用 `tokens = 128`、`sequences = 1`、KV/Indexer 精度为 BF16/FP16；结果是未做 TP/PP/CP 分片的完整逻辑缓存。Draft/MTP cache 不计；Qwen 可选 linear-attention state 不计；Kimi-K3 行包含固定 KDA active state。
 
 缩写：`L`=总层数，`full`=Full Attention 层，`SWA`=Sliding Window Attention 层，`linear`=线性注意力层，`kvh`=KV 头数，`hd`=head dimension，`kv_rank`=MLA KV rank，`rope`=RoPE 维度，`idx`=Indexer 维度，`W`=滑窗大小。
 
 > 对 Full + SWA 和 DeepSeek-V4 模型，表中的“平均每 token”仅是 `T = 128` 时的总量除以 128；超过窗口后 SWA 部分封顶，不能按该平均值线性外推。对 Kimi-K3，固定 KDA state 占主导，也同样不能用总平均值外推。
 
-### Cohere
+### GLM
 
-| Model                                                                                                               | 计算类型         | 关键配置                                         | BF16 / token | BF16 cache @ 128 tokens |
-| ------------------------------------------------------------------------------------------------------------------- | ------------ | -------------------------------------------- | -----------: | ----------------------: |
-| [Cohere Command R v01](https://huggingface.co/CohereLabs/c4ai-command-r-v01/raw/main/config.json)                   | MHA/GQA      | L=40; kvh=64; hd=128                         | 1280.000 KiB |           160.00000 MiB |
-| [Cohere Command R+](https://huggingface.co/CohereLabs/c4ai-command-r-plus/raw/main/config.json)                     | MHA/GQA      | L=64; kvh=8; hd=128                          |  256.000 KiB |            32.00000 MiB |
-| [Cohere Command R7B 12-2024](https://huggingface.co/CohereLabs/c4ai-command-r7b-12-2024/raw/main/config.json)       | Full+SWA GQA | L=32; full=8; SWA=24; kvh=8; hd=128; W=4096  |  128.000 KiB |            16.00000 MiB |
-| [Cohere Command A 03-2025](https://huggingface.co/CohereLabs/c4ai-command-a-03-2025/raw/main/config.json)           | Full+SWA GQA | L=64; full=16; SWA=48; kvh=8; hd=128; W=4096 |  256.000 KiB |            32.00000 MiB |
-| [Cohere Command A Plus 05-2026](https://huggingface.co/CohereLabs/command-a-plus-05-2026-bf16/raw/main/config.json) | Full+SWA GQA | L=32; full=8; SWA=24; kvh=8; hd=128; W=4096  |  128.000 KiB |            16.00000 MiB |
+| Model | 计算类型 | 关键配置 | BF16 / token | BF16 cache @ 128 tokens |
+| --- | --- | --- | ---: | ---: |
+| [GLM-5](https://huggingface.co/zai-org/GLM-5/raw/main/config.json) | MLA+Indexer | L=78; kv_rank=512; rope=64; idx=128 | 107.250 KiB | 13.40625 MiB |
+| [GLM-5.1](https://huggingface.co/zai-org/GLM-5.1/raw/main/config.json) | MLA+Indexer | L=78; kv_rank=512; rope=64; idx=128 | 107.250 KiB | 13.40625 MiB |
+| [GLM-5.2](https://huggingface.co/zai-org/GLM-5.2/raw/main/config.json) | MLA+Indexer | L=78; kv_rank=512; rope=64; idx=128; idx_full=21; idx_shared=57 | 93.000 KiB | 11.62500 MiB |
 
 ### DeepSeek
 
@@ -201,56 +194,6 @@ DeepSeek-V4-Flash = 43 × 128 × 512 × 2 = 5.375 MiB
 | [DeepSeek V3.2](https://huggingface.co/deepseek-ai/DeepSeek-V3.2/raw/main/config.json)         | MLA+Indexer | L=61; kv_rank=512; rope=64; idx=128                      |   83.875 KiB |            10.48438 MiB |
 | [DeepSeek V3](https://huggingface.co/deepseek-ai/DeepSeek-V3/raw/main/config.json)             | MLA         | L=61; kv_rank=512; rope=64                               |   68.625 KiB |             8.57813 MiB |
 | [DeepSeek R1](https://huggingface.co/deepseek-ai/DeepSeek-R1/raw/main/config.json)             | MLA         | L=61; kv_rank=512; rope=64                               |   68.625 KiB |             8.57813 MiB |
-
-### GLM
-
-| Model | 计算类型 | 关键配置 | BF16 / token | BF16 cache @ 128 tokens |
-| --- | --- | --- | ---: | ---: |
-| [GLM-5](https://huggingface.co/zai-org/GLM-5/raw/main/config.json) | MLA+Indexer | L=78; kv_rank=512; rope=64; idx=128 | 107.250 KiB | 13.40625 MiB |
-| [GLM-5.1](https://huggingface.co/zai-org/GLM-5.1/raw/main/config.json) | MLA+Indexer | L=78; kv_rank=512; rope=64; idx=128 | 107.250 KiB | 13.40625 MiB |
-| [GLM-5.2](https://huggingface.co/zai-org/GLM-5.2/raw/main/config.json) | MLA+Indexer | L=78; kv_rank=512; rope=64; idx=128; idx_full=21; idx_shared=57 | 93.000 KiB | 11.62500 MiB |
-
-### Gemma
-
-| Model | 计算类型 | 关键配置 | BF16 / token | BF16 cache @ 128 tokens |
-| --- | --- | --- | ---: | ---: |
-| [Gemma 4 E2B](https://huggingface.co/google/gemma-4-E2B/raw/main/config.json) | Full+SWA GQA | L=35; full=3; SWA=12; kvh=1; hd=256; ghd=512; W=512 | 18.000 KiB | 2.25000 MiB |
-| [Gemma 4 E4B](https://huggingface.co/google/gemma-4-E4B/raw/main/config.json) | Full+SWA GQA | L=42; full=4; SWA=20; kvh=2; hd=256; ghd=512; W=512 | 56.000 KiB | 7.00000 MiB |
-| [Gemma 4 26B-A4B](https://huggingface.co/google/gemma-4-26B-A4B/raw/main/config.json) | Full+SWA GQA | L=30; full=5; SWA=25; kvh=8; gkvh=2; hd=256; ghd=512; W=1024 | 220.000 KiB | 27.50000 MiB |
-| [Gemma 4 31B](https://huggingface.co/google/gemma-4-31B/raw/main/config.json) | Full+SWA GQA | L=60; full=10; SWA=50; kvh=16; gkvh=4; hd=256; ghd=512; W=1024 | 880.000 KiB | 110.00000 MiB |
-
-### Kimi
-
-| Model | 计算类型 | 关键配置 | BF16 / token | BF16 cache @ 128 tokens |
-| --- | --- | --- | ---: | ---: |
-| [Kimi K3](https://huggingface.co/moonshotai/Kimi-K3/blob/main/config.json) | MLA+KDA | L=93; full=24; KDA=69; kv_rank=512; rope=64; kda_h=96; kda_hd=128; kda_conv=4 | 27.000 KiB（仅 MLA） | 431.930 MiB（含 428.555 MiB KDA state） |
-| [Kimi K2.5](https://huggingface.co/moonshotai/Kimi-K2.5/raw/main/config.json) | MLA | L=61; kv_rank=512; rope=64 | 68.625 KiB | 8.57813 MiB |
-| [Kimi K2.6](https://huggingface.co/moonshotai/Kimi-K2.6/raw/main/config.json) | MLA | L=61; kv_rank=512; rope=64 | 68.625 KiB | 8.57813 MiB |
-
-### Llama
-
-| Model | 计算类型 | 关键配置 | BF16 / token | BF16 cache @ 128 tokens |
-| --- | --- | --- | ---: | ---: |
-| [Llama 3.1 8B](https://huggingface.co/meta-llama/Llama-3.1-8B-Instruct/raw/main/config.json) | MHA/GQA | L=32; kvh=8; hd=128 | 128.000 KiB | 16.00000 MiB |
-| [Llama 3.1 70B](https://huggingface.co/meta-llama/Llama-3.1-70B-Instruct/raw/main/config.json) | MHA/GQA | L=80; kvh=8; hd=128 | 320.000 KiB | 40.00000 MiB |
-| [Llama 3.3 70B](https://huggingface.co/meta-llama/Llama-3.3-70B-Instruct/raw/main/config.json) | MHA/GQA | L=80; kvh=8; hd=128 | 320.000 KiB | 40.00000 MiB |
-
-### MiMo
-
-| Model | 计算类型 | 关键配置 | BF16 / token | BF16 cache @ 128 tokens |
-| --- | --- | --- | ---: | ---: |
-| [MiMo-V2.5](https://huggingface.co/XiaomiMiMo/MiMo-V2.5/raw/main/config.json) | Full+SWA GQA | L=48; full=9; SWA=39; kvh=4; hd=192; vhd=128; swa_kvh=8; swa_hd=192; swa_vhd=128; W=128 | 217.500 KiB | 27.18750 MiB |
-| [MiMo-V2.5-Pro](https://huggingface.co/XiaomiMiMo/MiMo-V2.5-Pro/raw/main/config.json) | Full+SWA GQA | L=70; full=10; SWA=60; kvh=8; hd=192; vhd=128; swa_kvh=8; swa_hd=192; swa_vhd=128; W=128 | 350.000 KiB | 43.75000 MiB |
-
-### MiniMax
-
-| Model | 计算类型 | 关键配置 | BF16 / token | BF16 cache @ 128 tokens |
-| --- | --- | --- | ---: | ---: |
-| [MiniMax M2](https://huggingface.co/MiniMaxAI/MiniMax-M2/raw/main/config.json) | MHA/GQA | L=62; kvh=8; hd=128 | 248.000 KiB | 31.00000 MiB |
-| [MiniMax M2.1](https://huggingface.co/MiniMaxAI/MiniMax-M2.1/raw/main/config.json) | MHA/GQA | L=62; kvh=8; hd=128 | 248.000 KiB | 31.00000 MiB |
-| [MiniMax M2.5](https://huggingface.co/MiniMaxAI/MiniMax-M2.5/raw/main/config.json) | MHA/GQA | L=62; kvh=8; hd=128 | 248.000 KiB | 31.00000 MiB |
-| [MiniMax M2.7](https://huggingface.co/MiniMaxAI/MiniMax-M2.7/raw/main/config.json) | MHA/GQA | L=62; kvh=8; hd=128 | 248.000 KiB | 31.00000 MiB |
-| [MiniMax M3](https://huggingface.co/MiniMaxAI/MiniMax-M3/raw/main/config.json) | GQA+MSA Indexer | L=60; full=3; sparse=57; kvh=4; hd=128; idx=128; idx_h=4 | 134.250 KiB | 16.78125 MiB |
 
 ### Qwen
 
@@ -280,4 +223,62 @@ DeepSeek-V4-Flash = 43 × 128 × 512 × 2 = 5.375 MiB
 | [Qwen2.5-7B](https://huggingface.co/Qwen/Qwen2.5-7B-Instruct/raw/main/config.json)               | MHA/GQA     | L=28; kvh=4; hd=128                     |   56.000 KiB |             7.00000 MiB |
 | [Qwen2.5-Coder-32B](https://huggingface.co/Qwen/Qwen2.5-Coder-32B-Instruct/raw/main/config.json) | MHA/GQA     | L=64; kvh=8; hd=128                     |  256.000 KiB |            32.00000 MiB |
 
+### MiniMax
+
+| Model | 计算类型 | 关键配置 | BF16 / token | BF16 cache @ 128 tokens |
+| --- | --- | --- | ---: | ---: |
+| [MiniMax M2](https://huggingface.co/MiniMaxAI/MiniMax-M2/raw/main/config.json) | MHA/GQA | L=62; kvh=8; hd=128 | 248.000 KiB | 31.00000 MiB |
+| [MiniMax M2.1](https://huggingface.co/MiniMaxAI/MiniMax-M2.1/raw/main/config.json) | MHA/GQA | L=62; kvh=8; hd=128 | 248.000 KiB | 31.00000 MiB |
+| [MiniMax M2.5](https://huggingface.co/MiniMaxAI/MiniMax-M2.5/raw/main/config.json) | MHA/GQA | L=62; kvh=8; hd=128 | 248.000 KiB | 31.00000 MiB |
+| [MiniMax M2.7](https://huggingface.co/MiniMaxAI/MiniMax-M2.7/raw/main/config.json) | MHA/GQA | L=62; kvh=8; hd=128 | 248.000 KiB | 31.00000 MiB |
+| [MiniMax M3](https://huggingface.co/MiniMaxAI/MiniMax-M3/raw/main/config.json) | GQA+MSA Indexer | L=60; full=3; sparse=57; kvh=4; hd=128; idx=128; idx_h=4 | 134.250 KiB | 16.78125 MiB |
+
+### Kimi
+
+| Model | 计算类型 | 关键配置 | BF16 / token | BF16 cache @ 128 tokens |
+| --- | --- | --- | ---: | ---: |
+| [Kimi K3](https://huggingface.co/moonshotai/Kimi-K3/blob/main/config.json) | MLA+KDA | L=93; full=24; KDA=69; kv_rank=512; rope=64; kda_h=96; kda_hd=128; kda_conv=4 | 27.000 KiB（仅 MLA） | 431.930 MiB（含 428.555 MiB KDA state） |
+| [Kimi K2.5](https://huggingface.co/moonshotai/Kimi-K2.5/raw/main/config.json) | MLA | L=61; kv_rank=512; rope=64 | 68.625 KiB | 8.57813 MiB |
+| [Kimi K2.6](https://huggingface.co/moonshotai/Kimi-K2.6/raw/main/config.json) | MLA | L=61; kv_rank=512; rope=64 | 68.625 KiB | 8.57813 MiB |
+
+### Cohere
+
+| Model                                                                                                               | 计算类型         | 关键配置                                         | BF16 / token | BF16 cache @ 128 tokens |
+| ------------------------------------------------------------------------------------------------------------------- | ------------ | -------------------------------------------- | -----------: | ----------------------: |
+| [Cohere Command R v01](https://huggingface.co/CohereLabs/c4ai-command-r-v01/raw/main/config.json)                   | MHA/GQA      | L=40; kvh=64; hd=128                         | 1280.000 KiB |           160.00000 MiB |
+| [Cohere Command R+](https://huggingface.co/CohereLabs/c4ai-command-r-plus/raw/main/config.json)                     | MHA/GQA      | L=64; kvh=8; hd=128                          |  256.000 KiB |            32.00000 MiB |
+| [Cohere Command R7B 12-2024](https://huggingface.co/CohereLabs/c4ai-command-r7b-12-2024/raw/main/config.json)       | Full+SWA GQA | L=32; full=8; SWA=24; kvh=8; hd=128; W=4096  |  128.000 KiB |            16.00000 MiB |
+| [Cohere Command A 03-2025](https://huggingface.co/CohereLabs/c4ai-command-a-03-2025/raw/main/config.json)           | Full+SWA GQA | L=64; full=16; SWA=48; kvh=8; hd=128; W=4096 |  256.000 KiB |            32.00000 MiB |
+| [Cohere Command A Plus 05-2026](https://huggingface.co/CohereLabs/command-a-plus-05-2026-bf16/raw/main/config.json) | Full+SWA GQA | L=32; full=8; SWA=24; kvh=8; hd=128; W=4096  |  128.000 KiB |            16.00000 MiB |
+
+### Gemma
+
+| Model | 计算类型 | 关键配置 | BF16 / token | BF16 cache @ 128 tokens |
+| --- | --- | --- | ---: | ---: |
+| [Gemma 4 E2B](https://huggingface.co/google/gemma-4-E2B/raw/main/config.json) | Full+SWA GQA | L=35; full=3; SWA=12; kvh=1; hd=256; ghd=512; W=512 | 18.000 KiB | 2.25000 MiB |
+| [Gemma 4 E4B](https://huggingface.co/google/gemma-4-E4B/raw/main/config.json) | Full+SWA GQA | L=42; full=4; SWA=20; kvh=2; hd=256; ghd=512; W=512 | 56.000 KiB | 7.00000 MiB |
+| [Gemma 4 26B-A4B](https://huggingface.co/google/gemma-4-26B-A4B/raw/main/config.json) | Full+SWA GQA | L=30; full=5; SWA=25; kvh=8; gkvh=2; hd=256; ghd=512; W=1024 | 220.000 KiB | 27.50000 MiB |
+| [Gemma 4 31B](https://huggingface.co/google/gemma-4-31B/raw/main/config.json) | Full+SWA GQA | L=60; full=10; SWA=50; kvh=16; gkvh=4; hd=256; ghd=512; W=1024 | 880.000 KiB | 110.00000 MiB |
+
+### Llama
+
+| Model | 计算类型 | 关键配置 | BF16 / token | BF16 cache @ 128 tokens |
+| --- | --- | --- | ---: | ---: |
+| [Llama 3.1 8B](https://huggingface.co/meta-llama/Llama-3.1-8B-Instruct/raw/main/config.json) | MHA/GQA | L=32; kvh=8; hd=128 | 128.000 KiB | 16.00000 MiB |
+| [Llama 3.1 70B](https://huggingface.co/meta-llama/Llama-3.1-70B-Instruct/raw/main/config.json) | MHA/GQA | L=80; kvh=8; hd=128 | 320.000 KiB | 40.00000 MiB |
+| [Llama 3.3 70B](https://huggingface.co/meta-llama/Llama-3.3-70B-Instruct/raw/main/config.json) | MHA/GQA | L=80; kvh=8; hd=128 | 320.000 KiB | 40.00000 MiB |
+
+### MiMo
+
+| Model | 计算类型 | 关键配置 | BF16 / token | BF16 cache @ 128 tokens |
+| --- | --- | --- | ---: | ---: |
+| [MiMo-V2.5](https://huggingface.co/XiaomiMiMo/MiMo-V2.5/raw/main/config.json) | Full+SWA GQA | L=48; full=9; SWA=39; kvh=4; hd=192; vhd=128; swa_kvh=8; swa_hd=192; swa_vhd=128; W=128 | 217.500 KiB | 27.18750 MiB |
+| [MiMo-V2.5-Pro](https://huggingface.co/XiaomiMiMo/MiMo-V2.5-Pro/raw/main/config.json) | Full+SWA GQA | L=70; full=10; SWA=60; kvh=8; hd=192; vhd=128; swa_kvh=8; swa_hd=192; swa_vhd=128; W=128 | 350.000 KiB | 43.75000 MiB |
+
 > 对于 Full+SWA 模型，128-token 结果只代表该序列长度；当序列超过滑窗后，SWA 部分按 `min(tokens, sliding_window)` 封顶，不能继续用该行的平均 `/ token` 值线性外推。
+
+## 参考链接
+
+- [vLLM 官方：DeepSeek V4 的缓存布局、统一 256-token 逻辑块与 BF16 算例](https://vllm.ai/blog/2026-04-24-deepseek-v4)
+- [DeepSeek-V4-Pro 官方配置](https://huggingface.co/deepseek-ai/DeepSeek-V4-Pro/blob/main/config.json) / [DeepSeek-V4-Flash 官方配置](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/main/config.json)
+- [KV Cache Size Calculator](https://kvcache.ai/tools/kv-cache-size-calculator/)
