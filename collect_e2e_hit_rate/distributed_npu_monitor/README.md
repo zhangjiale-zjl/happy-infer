@@ -1,0 +1,105 @@
+# Distributed NPU Monitor
+
+这是一个与现有 `collect_e2e_hit_rate.py` 完全独立的轻量分布式 NPU 监控组件，不改变原有命中率采集功能。
+
+- 主节点从已有 Proxy `--config` 中解析 `--prefiller-hosts/--prefiller-ports`，得到每个 IP 上的 Engine 及其顺序；
+- 每个计算节点的 Agent 每 5 秒执行一次本机 `npu-smi info`，仅上报逐卡 `AICore(%)` 计算负载；
+- Collector 自动用“该 IP 的卡数 ÷ 该 IP 的 Engine 数量”计算每个 Engine 的卡数；
+- Engine 按 Proxy 配置顺序、NPU 按卡号升序连续映射，无需用户指定卡数；
+- 仅使用 Python 标准库，不接入 Prometheus。
+
+## 最小启动示例
+
+主节点：
+
+```bash
+python collect_e2e_hit_rate/distributed_npu_server.py \
+  --config ./start_proxy.sh \
+  --watch
+```
+
+8 个计算节点各自无参数启动 Agent：
+
+```bash
+python collect_e2e_hit_rate/distributed_npu_agent.py
+```
+
+Agent 默认连接 `http://happy-infer-master:9108`，因此需要通过 DNS 或每台从节点的 `/etc/hosts` 将 `happy-infer-master` 解析到主节点 IP。例如：
+
+```text
+10.0.0.1 happy-infer-master
+```
+
+`node_ip` 会根据通往 Collector 的本机路由自动探测，不需要单独指定。默认端口为 `9108`，统计窗口为 `10s`，终端刷新间隔为 `5s`，Agent 上报间隔为 `5s`。
+
+如果集群不使用默认主机名，可通过环境变量统一配置：
+
+```bash
+export HAPPY_INFER_NPU_SERVER=http://10.0.0.1:9108
+python collect_e2e_hit_rate/distributed_npu_agent.py
+```
+
+命令行 `--server` 和 `--node-ip` 仍保留，用于临时覆盖自动配置。
+
+## 自动映射规则
+
+Proxy 配置已经提供 Engine endpoint，例如：
+
+```bash
+--prefiller-hosts 10.0.0.11 10.0.0.11 10.0.0.12 \
+--prefiller-ports 8000 8001 8000
+```
+
+假设 `10.0.0.11` 的 Agent 从 `npu-smi info` 检测到卡 `0-7`：
+
+```text
+10.0.0.11 共有 8 张卡 / 2 个 Engine = 每个 Engine 4 张卡
+
+Proxy 顺序 1: 10.0.0.11:8000 -> Engine0:8000 -> NPU 0,1,2,3
+Proxy 顺序 2: 10.0.0.11:8001 -> Engine1:8001 -> NPU 4,5,6,7
+```
+
+如果一个 IP 只有一个 Engine，该 IP 的全部卡直接归入 `Engine0`。如果卡数不能被 Engine 数量整除，本次上报会被拒绝并给出错误，避免静默生成错误映射。
+
+如果不使用 `--config`，仍可通过重复传入 `--expected-node-ip`，并在 Agent 端用 `--engine-npu-map Engine0=0,1` 显式配置；这是兼容模式，不是推荐的 8 机用法。
+
+## 终端效果
+
+```text
+Happy Infer - Distributed NPU Monitor
+Updated: 2026-07-30 20:45:00  Window: 10s  Refresh: 5s  Nodes: 8/8
+
++-------------+--------------+-----------+--------------------------------+---------+-------+------+
+| IP          | Engine       | NPU Cards | NPU Load Now/Avg/Min/Max       | Samples | Agent | Age  |
++-------------+--------------+-----------+--------------------------------+---------+-------+------+
+| 10.0.0.11   | Engine0:8000 | 0,1,2,3   | 63.0% / 58.4% / 42.0% / 81.0% | 3       | OK    | 1.2s |
+| 10.0.0.11   | Engine1:8001 | 4,5,6,7   | 71.0% / 69.2% / 55.0% / 88.0% | 3       | OK    | 1.2s |
+| 10.0.0.12   | Engine0      | 0,1,2,3   | 66.0% / 62.5% / 48.0% / 79.0% | 3       | OK    | 0.9s |
+| TOTAL       | --           | 32 cards  | 67.0% / 63.8% / 49.0% / 84.5% | 24      | OK    | --   |
++-------------+--------------+-----------+--------------------------------+---------+-------+------+
+```
+
+`NPU Load` 始终表示 `AICore(%)` 计算负载，不是显存占用。`Ctrl+C` 会同时停止终端刷新和 HTTP Collector。
+
+## 常用参数
+
+| 进程 | 参数 | 默认值 | 说明 |
+|---|---|---:|---|
+| Collector | `--config` | 无 | 现有 Proxy 启动命令或 JSON 配置 |
+| Collector | `--watch` | 关闭 | 启用终端实时刷新 |
+| Collector | `--window` | `10s` | Avg/Min/Max 统计窗口 |
+| Collector | `--refresh` | `5s` | 终端和内置状态页刷新间隔 |
+| Collector | `--stale-after` | `15s` | 超时未上报则标记 `STALE` |
+| Collector | `--retention` | `1h` | 主节点内存中的过程样本保留时间 |
+| Agent | `--server` | `http://happy-infer-master:9108` | Collector 地址，也可用 `HAPPY_INFER_NPU_SERVER` 设置 |
+| Agent | `--node-ip` | 自动探测 | 使用通往 Collector 的本机路由地址，也可用 `HAPPY_INFER_NPU_NODE_IP` 设置 |
+| Agent | `--interval` | `5s` | 采集和上报间隔 |
+| Agent | `--once` | 关闭 | 仅采集并上报一次，适合连通性验证 |
+
+可选共享 Token：
+
+```bash
+export HAPPY_INFER_NPU_TOKEN='replace-with-a-random-token'
+```
+
+Collector 还提供 `GET /api/v1/snapshot?window=10s`、`GET /healthz` 和浏览器状态页 `GET /`。

@@ -8,13 +8,17 @@ from collect_e2e_hit_rate.collect_e2e_hit_rate import (
     build_report_sample,
     counter_delta,
     parse_duration,
+    parse_engine_npu_map,
     parse_metrics,
+    parse_npu_smi_info,
     parse_prompt_token_stats,
     parse_request_counts,
     render_dashboard,
     render_html_report,
     render_session_summary,
+    select_npu_load_window,
     select_window_baseline,
+    summarize_npu_load_history,
 )
 
 
@@ -225,6 +229,13 @@ class TestDashboard(unittest.TestCase):
             total_prompt_tokens=18000,
             total_prompt_count=15,
         )
+        for snapshot, load in ((first, 20.0), (last, 80.0)):
+            snapshot.npu_load_enabled = True
+            snapshot.npu_cards = {"Engine0": ("0",), "TOTAL": ("0",)}
+            snapshot.npu_loads = {"Engine0": load, "TOTAL": load}
+            snapshot.npu_load_window_avg = {"Engine0": load, "TOTAL": load}
+            snapshot.npu_load_window_min = {"Engine0": load, "TOTAL": load}
+            snapshot.npu_load_window_max = {"Engine0": load, "TOTAL": load}
         started = datetime(2026, 7, 28, 10, 0, tzinfo=timezone.utc)
         samples = [
             build_report_sample(first, first, started, 0.0, 0.0),
@@ -247,6 +258,63 @@ class TestDashboard(unittest.TestCase):
         self.assertIn("80.00%", report)
         self.assertIn("session.jsonl", report)
         self.assertIn('id="report-data"', report)
+        self.assertIn("NPU AI Core compute load", report)
+        self.assertIn("NPU Load Avg/Min/Max", report)
+        self.assertIn("50.0% / 20.0% / 80.0%", report)
+class TestNpuComputeLoad(unittest.TestCase):
+    def test_parse_basic_npu_smi_aicore_and_process_rows(self):
+        output = """
+| NPU Name | Health | Power(W) Temp(C) | Bus-Id | AICore(%) | HBM-Usage(MB) |
+| 0 910B | OK | 90.0 42 | | | |
+| | 0 | 0 | 0000:81:00.0 | 37 | 1024 / 65536 |
+| 1 910B | OK | 91.0 43 | | | |
+| | 0 | 0 | 0000:82:00.0 | 61 | 2048 / 65536 |
+| NPU | Process id | Process name | Process memory(MB) |
+| 0 | 1234 | vllm | 1000 |
+| 1 | 5678 | vllm | 1200 |
+"""
+        loads, pids = parse_npu_smi_info(output)
+        self.assertEqual(loads, {"0": 37.0, "1": 61.0})
+        self.assertEqual(pids, {"0": {1234}, "1": {5678}})
+
+    def test_parse_explicit_engine_card_mapping(self):
+        self.assertEqual(
+            parse_engine_npu_map("Engine0=0,1"),
+            ("Engine0", ("0", "1")),
+        )
+        self.assertEqual(parse_engine_npu_map("1=2"), ("Engine1", ("2",)))
+
+    def test_window_stats_include_average_minimum_and_maximum(self):
+        history = deque([
+            (0.0, {"Engine0": 10.0, "TOTAL": 10.0}),
+            (5.0, {"Engine0": 70.0, "TOTAL": 70.0}),
+            (10.0, {"Engine0": 40.0, "TOTAL": 40.0}),
+        ])
+        stats = select_npu_load_window(history, 10.0, 10.0)
+        self.assertEqual(
+            stats["Engine0"],
+            {"avg": 40.0, "min": 10.0, "max": 70.0},
+        )
+        self.assertEqual(summarize_npu_load_history(history)["TOTAL"]["max"], 70.0)
+
+    def test_dashboard_shows_now_average_minimum_and_maximum(self):
+        snapshot = MetricsSnapshot(
+            prefix={"0": {"queries": 100, "hits": 40}},
+            external={"0": {"queries": 80, "hits": 20}},
+            requests={"0": 5},
+            total_requests=5,
+            npu_loads={"Engine0": 60.0, "TOTAL": 60.0},
+            npu_load_window_avg={"Engine0": 50.0, "TOTAL": 50.0},
+            npu_load_window_min={"Engine0": 30.0, "TOTAL": 30.0},
+            npu_load_window_max={"Engine0": 80.0, "TOTAL": 80.0},
+            npu_cards={"Engine0": ("0", "1"), "TOTAL": ("0", "1")},
+            npu_load_enabled=True,
+        )
+        output = render_dashboard(snapshot, snapshot, 10.0, 10.0, 5.0)
+        self.assertIn("NPU Load Now/Avg/Min/Max", output)
+        self.assertIn("60.0% / 50.0% / 30.0% / 80.0%", output)
+        self.assertIn("0,1", output)
+
 class TestDuration(unittest.TestCase):
     def test_duration_units(self):
         self.assertEqual(parse_duration("500ms"), 0.5)

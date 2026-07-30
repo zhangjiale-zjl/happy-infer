@@ -1,29 +1,4 @@
 #!/usr/bin/env python3
-"""
-从 vLLM 服务的 /metrics 端点获取指标，支持累积统计和增量统计（多次 benchmark）。
-增量模式会缓存上次的 metrics，计算两次之间的差值，得到本次 benchmark 的真实命中率。
-用法:
-    # 单次累积统计（默认，不保存状态）
-    python collect_e2e_hit_rate.py -H localhost -p 8000
-
-    # 增量模式：自动保存/读取缓存文件，计算本次增量
-    python collect_e2e_hit_rate.py -H localhost -p 8000 --inc
-
-    # 增量模式并指定缓存文件路径
-    python collect_e2e_hit_rate.py -H localhost -p 8000 --inc -c my_cache.json
-
-    # 重置缓存（下次运行从零开始）
-    python collect_e2e_hit_rate.py -H localhost -p 8000 --inc --reset
-
-    # 多个独立 DP Engine（可重复指定 --endpoint）
-    python collect_e2e_hit_rate.py \
-        --endpoint 10.0.0.1:8000 \
-        --endpoint 10.0.0.2:8001
-
-    # 从指定文件中的 Proxy 启动命令解析并仅统计 P 实例
-    python collect_e2e_hit_rate.py --config ./start_proxy.sh
-"""
-
 import argparse
 import json
 import html
@@ -32,6 +7,7 @@ import re
 import shlex
 import sys
 import time
+import subprocess
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -235,6 +211,70 @@ def parse_proxy_config_file(config_file):
     text = Path(config_file).read_text(encoding="utf-8-sig")
     return parse_proxy_config_text(text)
 
+
+def parse_json_config_data(config):
+    """Parse one or more metrics endpoints from a JSON configuration."""
+    if not isinstance(config, dict):
+        raise ValueError("the top-level JSON value must be an object")
+
+    if "endpoints" in config:
+        unexpected = set(config) - {"endpoints"}
+        if unexpected:
+            fields = ", ".join(sorted(unexpected))
+            raise ValueError(f"unsupported top-level JSON fields: {fields}")
+        endpoint_configs = config["endpoints"]
+        if not isinstance(endpoint_configs, list) or not endpoint_configs:
+            raise ValueError("endpoints must be a non-empty array")
+    else:
+        endpoint_configs = [config]
+
+    endpoints = []
+    for index, endpoint_config in enumerate(endpoint_configs):
+        label = f"endpoints[{index}]" if "endpoints" in config else "root object"
+        if not isinstance(endpoint_config, dict):
+            raise ValueError(f"{label} must be an object")
+
+        unexpected = set(endpoint_config) - {"ip", "port"}
+        if unexpected:
+            fields = ", ".join(sorted(unexpected))
+            raise ValueError(f"unsupported fields in {label}: {fields}")
+        missing = {"ip", "port"} - set(endpoint_config)
+        if missing:
+            fields = ", ".join(sorted(missing))
+            raise ValueError(f"missing fields in {label}: {fields}")
+
+        ip = endpoint_config["ip"]
+        port = endpoint_config["port"]
+        if not isinstance(ip, str) or not ip.strip():
+            raise ValueError(f"{label}.ip must be a non-empty string")
+        if isinstance(port, bool) or not isinstance(port, int):
+            raise ValueError(f"{label}.port must be an integer")
+        if not 1 <= port <= 65535:
+            raise ValueError(f"{label}.port must be between 1 and 65535")
+        endpoints.append((ip.strip(), port))
+
+    return endpoints
+
+
+def parse_json_config_text(text: str):
+    try:
+        config = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"invalid JSON at line {exc.lineno}, column {exc.colno}: {exc.msg}"
+        ) from exc
+    return parse_json_config_data(config)
+
+
+def parse_config_file(config_file):
+    config_path = Path(config_file)
+    text = config_path.read_text(encoding="utf-8-sig")
+    is_json = config_path.suffix.lower() == ".json"
+    if is_json or text.lstrip().startswith(("{", "[")):
+        return parse_json_config_text(text)
+    return parse_proxy_config_text(text)
+
+
 METRIC_SAMPLE_PATTERN = re.compile(
     r"^\s*(vllm:[A-Za-z_:][A-Za-z0-9_:]*)"
     r"(?:\{([^}]*)\})?\s+([-\d.eE+]+)(?:\s+\d+)?\s*$"
@@ -379,6 +419,293 @@ def namespace_counts(data, endpoint):
     }
 
 
+
+class NpuSmiError(RuntimeError):
+    pass
+
+
+def parse_engine_npu_map(value):
+    """Parse ENGINE=NPU[,NPU...] into a normalized explicit mapping."""
+    engine, separator, cards_text = str(value).partition("=")
+    engine = engine.strip()
+    if not separator or not engine or not cards_text.strip():
+        raise argparse.ArgumentTypeError(
+            "Engine/NPU 映射格式应为 Engine0=0,1"
+        )
+    if engine.isdigit():
+        engine = f"Engine{engine}"
+    cards = []
+    for card in cards_text.split(","):
+        card = card.strip()
+        if not re.fullmatch(r"\d+", card):
+            raise argparse.ArgumentTypeError(
+                f"无效 NPU ID {card!r}；映射格式应为 Engine0=0,1"
+            )
+        if card not in cards:
+            cards.append(card)
+    return engine, tuple(cards)
+
+
+def parse_npu_smi_info(text):
+    """Parse card-level AICore load and card/PID ownership from npu-smi info."""
+    card_loads = {}
+    card_pids = defaultdict(set)
+    mode = None
+    current_npu = None
+    usage_npu = None
+    bus_pattern = re.compile(
+        r"\b[0-9A-Fa-f]{4}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}\.[0-9A-Fa-f]\b"
+    )
+
+    for raw_line in text.splitlines():
+        npu_match = re.match(r"\s*NPU ID\s*:\s*(\d+)\s*$", raw_line)
+        if npu_match:
+            usage_npu = npu_match.group(1)
+            continue
+        usage_match = re.match(
+            r"\s*Aicore Usage Rate\(%\)\s*:\s*(\d+(?:\.\d+)?)\s*$",
+            raw_line,
+            re.IGNORECASE,
+        )
+        if usage_match and usage_npu is not None:
+            card_loads[usage_npu] = float(usage_match.group(1))
+            continue
+
+        stripped = raw_line.strip()
+        if not stripped.startswith("|"):
+            continue
+        cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+        joined = " ".join(cells)
+        if "AICore(%)" in joined and "Bus-Id" in joined:
+            mode = "device"
+            current_npu = None
+            continue
+        if "Process id" in joined and "Process name" in joined:
+            mode = "process"
+            continue
+        if not cells or all(not cell for cell in cells):
+            continue
+
+        if mode == "device":
+            bus_index = next(
+                (index for index, cell in enumerate(cells) if bus_pattern.search(cell)),
+                None,
+            )
+            if bus_index is None:
+                npu_match = re.match(r"(\d+)\b", cells[0])
+                if npu_match:
+                    current_npu = npu_match.group(1)
+                continue
+            if current_npu is None or bus_index + 1 >= len(cells):
+                continue
+            load_match = re.match(r"\s*(\d+(?:\.\d+)?)\b", cells[bus_index + 1])
+            if load_match:
+                card_loads[current_npu] = float(load_match.group(1))
+            continue
+
+        if mode == "process" and len(cells) >= 2:
+            npu_match = re.match(r"\s*(\d+)\b", cells[0])
+            pid_match = re.match(r"\s*(\d+)\b", cells[1])
+            if npu_match and pid_match:
+                card_pids[npu_match.group(1)].add(int(pid_match.group(1)))
+
+    return card_loads, dict(card_pids)
+
+
+def fetch_npu_smi_info(npu_smi_bin="npu-smi", timeout=10.0):
+    try:
+        result = subprocess.run(
+            [str(npu_smi_bin), "info"],
+            check=False,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise NpuSmiError(f"npu-smi info failed: {exc}") from exc
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip()
+        if detail:
+            detail = detail.splitlines()[-1]
+        raise NpuSmiError(
+            f"npu-smi info exited with {result.returncode}"
+            + (f": {detail}" if detail else "")
+        )
+    return result.stdout
+
+
+def read_process_dp_rank(pid, proc_root=Path("/proc")):
+    """Read vLLM's global/local DP rank from a process environment or cmdline."""
+    process_dir = Path(proc_root) / str(pid)
+    try:
+        environ = (process_dir / "environ").read_bytes().split(b"\0")
+    except OSError:
+        environ = []
+    values = {}
+    for entry in environ:
+        key, separator, value = entry.partition(b"=")
+        if separator:
+            values[key.decode("utf-8", "replace")] = value.decode(
+                "utf-8", "replace"
+            )
+    for name in ("VLLM_DP_RANK", "VLLM_DP_RANK_LOCAL"):
+        value = values.get(name)
+        if value is not None and re.fullmatch(r"\d+", value):
+            return int(value)
+
+    try:
+        cmdline = (process_dir / "cmdline").read_bytes().replace(b"\0", b" ").decode(
+            "utf-8", "replace"
+        )
+    except OSError:
+        return None
+    match = re.search(r"--data-parallel-rank(?:=|\s+)(\d+)", cmdline)
+    return int(match.group(1)) if match else None
+
+
+def discover_dp_rank_cards(card_pids, proc_root=Path("/proc")):
+    rank_cards = defaultdict(set)
+    for card, pids in card_pids.items():
+        for pid in pids:
+            rank = read_process_dp_rank(pid, proc_root=proc_root)
+            if rank is not None:
+                rank_cards[rank].add(str(card))
+    return {rank: tuple(sorted(cards, key=int)) for rank, cards in rank_cards.items()}
+
+def _display_engine_name(engine):
+    return f"Engine{engine}" if engine.isdigit() else engine
+
+
+def resolve_engine_npu_mapping(snapshot, rank_cards, explicit_mapping=None):
+    """Resolve dashboard Engine names to NPU IDs; explicit values take priority."""
+    engine_names = [
+        _display_engine_name(engine)
+        for engine in sorted(
+            set(snapshot.prefix) | set(snapshot.external),
+            key=engine_sort_key,
+        )
+    ]
+    explicit_mapping = explicit_mapping or {}
+    mapping = {
+        engine: tuple(str(card) for card in cards)
+        for engine, cards in explicit_mapping.items()
+        if engine in engine_names
+    }
+    for rank, cards in rank_cards.items():
+        suffix = f"Engine{rank}"
+        candidates = [
+            engine
+            for engine in engine_names
+            if engine == suffix or engine.endswith("/" + suffix)
+        ]
+        if len(candidates) == 1 and candidates[0] not in mapping:
+            mapping[candidates[0]] = tuple(cards)
+    unmatched_engines = [engine for engine in engine_names if engine not in mapping]
+    unknown_explicit = [engine for engine in explicit_mapping if engine not in engine_names]
+    return mapping, unmatched_engines, unknown_explicit
+
+
+def collect_engine_npu_loads(
+    snapshot,
+    explicit_mapping=None,
+    npu_smi_bin="npu-smi",
+    proc_root=Path("/proc"),
+):
+    """Collect AICore load and aggregate the cards assigned to each DP Engine."""
+    output = fetch_npu_smi_info(npu_smi_bin=npu_smi_bin)
+    card_loads, card_pids = parse_npu_smi_info(output)
+    if not card_loads:
+        raise NpuSmiError("npu-smi info returned no AICore(%) card data")
+    rank_cards = discover_dp_rank_cards(card_pids, proc_root=proc_root)
+    mapping, unmatched_engines, unknown_explicit = resolve_engine_npu_mapping(
+        snapshot,
+        rank_cards,
+        explicit_mapping=explicit_mapping,
+    )
+
+    card_owners = defaultdict(list)
+    for engine, cards in mapping.items():
+        for card in cards:
+            card_owners[str(card)].append(engine)
+    conflicts = {
+        card: owners for card, owners in card_owners.items() if len(owners) > 1
+    }
+    if conflicts:
+        detail = "; ".join(f"NPU {card}: {', '.join(owners)}" for card, owners in conflicts.items())
+        raise NpuSmiError(f"NPU mapping conflict: {detail}")
+    engine_loads = {}
+    engine_cards = {}
+    missing_cards = set()
+    for engine, cards in mapping.items():
+        loads = []
+        for card in cards:
+            load = card_loads.get(str(card))
+            if load is None:
+                missing_cards.add(str(card))
+            else:
+                loads.append(load)
+        engine_cards[engine] = tuple(cards)
+        if loads:
+            engine_loads[engine] = sum(loads) / len(loads)
+
+    unique_cards = sorted(
+        {str(card) for cards in mapping.values() for card in cards},
+        key=int,
+    )
+    total_loads = [card_loads[card] for card in unique_cards if card in card_loads]
+    if total_loads:
+        engine_loads["TOTAL"] = sum(total_loads) / len(total_loads)
+        engine_cards["TOTAL"] = tuple(unique_cards)
+
+    warnings = []
+    if unmatched_engines:
+        warnings.append(
+            "NPU mapping unavailable for "
+            + ", ".join(unmatched_engines)
+            + "; use --engine-npu-map"
+        )
+    if unknown_explicit:
+        warnings.append(
+            "NPU mapping references unknown Engine(s): "
+            + ", ".join(unknown_explicit)
+        )
+    if missing_cards:
+        warnings.append(
+            "npu-smi returned no AICore load for NPU(s): "
+            + ", ".join(sorted(missing_cards, key=int))
+        )
+    return engine_loads, engine_cards, " | ".join(warnings) or None
+
+def summarize_npu_load_history(history):
+    values = defaultdict(list)
+    for _, loads in history:
+        for engine, load in loads.items():
+            if load is not None:
+                values[engine].append(float(load))
+    return {
+        engine: {
+            "avg": sum(samples) / len(samples),
+            "min": min(samples),
+            "max": max(samples),
+        }
+        for engine, samples in values.items()
+        if samples
+    }
+
+
+def average_npu_load_history(history):
+    return {
+        engine: values["avg"]
+        for engine, values in summarize_npu_load_history(history).items()
+    }
+
+
+def select_npu_load_window(history, now, window_seconds):
+    boundary = now - window_seconds
+    while len(history) > 1 and history[0][0] < boundary:
+        history.popleft()
+    return summarize_npu_load_history(history)
 @dataclass
 class MetricsSnapshot:
     prefix: dict
@@ -388,6 +715,12 @@ class MetricsSnapshot:
     prompt: dict = field(default_factory=dict)
     total_prompt_tokens: Optional[int] = None
     total_prompt_count: Optional[int] = None
+    npu_loads: dict = field(default_factory=dict)
+    npu_load_window_avg: dict = field(default_factory=dict)
+    npu_load_window_min: dict = field(default_factory=dict)
+    npu_load_window_max: dict = field(default_factory=dict)
+    npu_cards: dict = field(default_factory=dict)
+    npu_load_enabled: bool = False
 
 
 def collect_metrics_snapshot(endpoints, quiet=False):
@@ -680,10 +1013,17 @@ def build_dashboard_rows(current, baseline):
         window["hit_tokens"] = _add_optional(
             window["prefix_hits"], window["external_hits"]
         )
+        display_engine = _display_engine_name(engine)
         rows.append({
-            "engine": f"Engine{engine}" if engine.isdigit() else engine,
+            "engine": display_engine,
             "total_rate": _rate(total["hit_tokens"], total["valid_tokens"]),
             "window_rate": _rate(window["hit_tokens"], window["valid_tokens"]),
+            "npu_load_now": current.npu_loads.get(display_engine),
+            "npu_load_avg": current.npu_load_window_avg.get(display_engine),
+            "npu_load_min": current.npu_load_window_min.get(display_engine),
+            "npu_load_max": current.npu_load_window_max.get(display_engine),
+            "npu_cards": current.npu_cards.get(display_engine, ()),
+            "npu_load_enabled": current.npu_load_enabled,
             "total": total,
             "window": window,
         })
@@ -723,6 +1063,12 @@ def build_dashboard_rows(current, baseline):
         "engine": "TOTAL",
         "total_rate": _rate(total_values["hit_tokens"], total_values["valid_tokens"]),
         "window_rate": _rate(window_values["hit_tokens"], window_values["valid_tokens"]),
+        "npu_load_now": current.npu_loads.get("TOTAL"),
+        "npu_load_avg": current.npu_load_window_avg.get("TOTAL"),
+        "npu_load_min": current.npu_load_window_min.get("TOTAL"),
+        "npu_load_max": current.npu_load_window_max.get("TOTAL"),
+        "npu_cards": current.npu_cards.get("TOTAL", ()),
+        "npu_load_enabled": current.npu_load_enabled,
         "total": total_values,
         "window": window_values,
     })
@@ -740,9 +1086,32 @@ def _format_average(value):
 def _format_rate(value):
     return "--" if value is None else f"{value:.2f}%"
 
+def _format_load(value):
+    return "--" if value is None else f"{value:.1f}%"
+
+
+def _format_npu_cards(cards):
+    return "--" if not cards else ",".join(str(card) for card in cards)
+
+
 
 def _format_pair(total, window, formatter):
     return f"{formatter(total)} / {formatter(window)}"
+
+def _format_load_stats(now, average, minimum, maximum):
+    return " / ".join(
+        _format_load(value)
+        for value in (now, average, minimum, maximum)
+    )
+
+
+
+def _format_load_summary(stats):
+    stats = stats or {}
+    return " / ".join(
+        _format_load(stats.get(key)) for key in ("avg", "min", "max")
+    )
+
 
 
 def render_dashboard(
@@ -755,8 +1124,12 @@ def render_dashboard(
     recording_path=None,
 ):
     """Render an npu-smi-like, dependency-free terminal table."""
-    headers = [
-        "Engine",
+    dashboard_rows = build_dashboard_rows(current, baseline)
+    show_npu = any(row["npu_load_enabled"] for row in dashboard_rows)
+    headers = ["Engine"]
+    if show_npu:
+        headers.extend(["NPU Cards", "NPU Load Now/Avg/Min/Max"])
+    headers.extend([
         "Prompt Tokens T/W",
         "Prompt Count T/W",
         "Avg Prompt T/W",
@@ -764,13 +1137,23 @@ def render_dashboard(
         "Prefix Hit T/W",
         "External Hit T/W",
         "E2E Hit T/W",
-    ]
+    ])
     table_rows = []
-    for row in build_dashboard_rows(current, baseline):
+    for row in dashboard_rows:
         total = row["total"]
         window = row["window"]
-        table_rows.append([
-            row["engine"],
+        values = [row["engine"]]
+        if show_npu:
+            values.extend([
+                _format_npu_cards(row["npu_cards"]),
+                _format_load_stats(
+                    row["npu_load_now"],
+                    row["npu_load_avg"],
+                    row["npu_load_min"],
+                    row["npu_load_max"],
+                ),
+            ])
+        values.extend([
             _format_pair(
                 total["prompt_tokens"], window["prompt_tokens"], _format_count
             ),
@@ -781,7 +1164,7 @@ def render_dashboard(
             _format_pair(total["external_hits"], window["external_hits"], _format_count),
             _format_pair(row["total_rate"], row["window_rate"], _format_rate),
         ])
-
+        table_rows.append(values)
     widths = [len(header) for header in headers]
     for row in table_rows:
         for index, cell in enumerate(row):
@@ -825,6 +1208,10 @@ def render_dashboard(
         "Prompt = vllm:request_prompt_tokens_sum/count; Avg Prompt = Tokens / Count.",
         "N/A means the endpoint metric cannot be attributed safely to an Engine.",
     ])
+    if show_npu:
+        lines.append(
+            "NPU Load Now/Avg/Min/Max = AICore(%) current and rolling-window stats."
+        )
     if recording_path:
         lines.append(f"Recording samples: {recording_path}")
     lines.append("Press Ctrl+C to stop and generate the HTML report.")
@@ -872,6 +1259,12 @@ def build_report_sample(
             "engine": row["engine"],
             "total_rate": row["total_rate"],
             "window_rate": row["window_rate"],
+            "npu_load_now": row["npu_load_now"],
+            "npu_load_avg": row["npu_load_avg"],
+            "npu_load_min": row["npu_load_min"],
+            "npu_load_max": row["npu_load_max"],
+            "npu_cards": list(row["npu_cards"]),
+            "npu_load_enabled": row["npu_load_enabled"],
             "total": _copy_report_period(row["total"]),
             "window": _copy_report_period(row["window"]),
         })
@@ -883,15 +1276,49 @@ def build_report_sample(
     }
 
 
+def summarize_report_npu_loads(samples):
+    values = defaultdict(list)
+    for sample in samples:
+        for row in sample["rows"]:
+            load = row.get("npu_load_now")
+            if load is not None:
+                values[row["engine"]].append(float(load))
+    return {
+        engine: {
+            "avg": sum(loads) / len(loads),
+            "min": min(loads),
+            "max": max(loads),
+        }
+        for engine, loads in values.items()
+        if loads
+    }
+
+
+def average_report_npu_loads(samples):
+    return {
+        engine: values["avg"]
+        for engine, values in summarize_report_npu_loads(samples).items()
+    }
+
 def _session_dashboard_rows(first_snapshot, last_snapshot):
     """Return cumulative totals plus deltas observed during this watch session."""
     return build_dashboard_rows(last_snapshot, first_snapshot)
 
 
-def render_session_summary(first_snapshot, last_snapshot, duration_seconds):
-    """Render the Ctrl+C summary using session deltas rather than a rolling window."""
-    headers = [
-        "Engine",
+def render_session_summary(
+    first_snapshot,
+    last_snapshot,
+    duration_seconds,
+    npu_session_stats=None,
+):
+    """Render counter deltas plus AICore avg/min/max observed in the session."""
+    session_rows = _session_dashboard_rows(first_snapshot, last_snapshot)
+    npu_session_stats = npu_session_stats or {}
+    show_npu = any(row["npu_load_enabled"] for row in session_rows)
+    headers = ["Engine"]
+    if show_npu:
+        headers.extend(["NPU Cards", "NPU Load Avg/Min/Max"])
+    headers.extend([
         "Prompt Tokens",
         "Prompt Count",
         "Avg Prompt",
@@ -899,12 +1326,17 @@ def render_session_summary(first_snapshot, last_snapshot, duration_seconds):
         "Prefix Hit",
         "External Hit",
         "E2E Hit",
-    ]
+    ])
     table_rows = []
-    for row in _session_dashboard_rows(first_snapshot, last_snapshot):
+    for row in session_rows:
         session = row["window"]
-        table_rows.append([
-            row["engine"],
+        values = [row["engine"]]
+        if show_npu:
+            values.extend([
+                _format_npu_cards(row["npu_cards"]),
+                _format_load_summary(npu_session_stats.get(row["engine"])),
+            ])
+        values.extend([
             _format_count(session["prompt_tokens"]),
             _format_count(session["prompt_count"]),
             _format_average(session["avg_prompt"]),
@@ -913,7 +1345,7 @@ def render_session_summary(first_snapshot, last_snapshot, duration_seconds):
             _format_count(session["external_hits"]),
             _format_rate(row["window_rate"]),
         ])
-
+        table_rows.append(values)
     widths = [len(header) for header in headers]
     for row in table_rows:
         for index, cell in enumerate(row):
@@ -947,7 +1379,14 @@ def _sample_metric(sample, engine, field, period="window"):
     for row in sample["rows"]:
         if row["engine"] != engine:
             continue
-        if field in ("total_rate", "window_rate"):
+        if field in (
+            "total_rate",
+            "window_rate",
+            "npu_load_now",
+            "npu_load_avg",
+            "npu_load_min",
+            "npu_load_max",
+        ):
             return row.get(field)
         return row.get(period, {}).get(field)
     return None
@@ -1137,37 +1576,97 @@ def render_html_report(
     elapsed = max(0.0, samples[-1]["elapsed_seconds"] - samples[0]["elapsed_seconds"])
     engines = _report_engines(samples)
 
-    hit_series = []
-    for index, engine in enumerate(engines):
-        hit_series.append({
+    session_npu_stats = summarize_report_npu_loads(samples)
+    show_npu = any(
+        row.get("npu_load_enabled")
+        for sample in samples
+        for row in sample["rows"]
+    )
+    hit_series = [
+        {
             "label": engine,
-            "color": "#e8f1f5" if engine == "TOTAL" else REPORT_COLORS[index % len(REPORT_COLORS)],
+            "color": (
+                "#e8f1f5"
+                if engine == "TOTAL"
+                else REPORT_COLORS[index % len(REPORT_COLORS)]
+            ),
             "engine": engine,
             "field": "window_rate",
-        })
+        }
+        for index, engine in enumerate(engines)
+    ]
+    npu_series = [
+        {
+            "label": engine,
+            "color": (
+                "#e8f1f5"
+                if engine == "TOTAL"
+                else REPORT_COLORS[index % len(REPORT_COLORS)]
+            ),
+            "engine": engine,
+            "field": "npu_load_now",
+        }
+        for index, engine in enumerate(engines)
+    ]
     average_series = [
         {
             "label": engine,
-            "color": "#e8f1f5" if engine == "TOTAL" else REPORT_COLORS[index % len(REPORT_COLORS)],
+            "color": (
+                "#e8f1f5"
+                if engine == "TOTAL"
+                else REPORT_COLORS[index % len(REPORT_COLORS)]
+            ),
             "engine": engine,
             "field": "avg_prompt",
         }
         for index, engine in enumerate(engines)
     ]
     token_series = [
-        {"label": "Prompt Tokens", "color": "#8ba7ff", "engine": "TOTAL", "field": "prompt_tokens"},
-        {"label": "Valid Tokens", "color": "#42c8d7", "engine": "TOTAL", "field": "valid_tokens"},
-        {"label": "Prefix Hit", "color": "#7bd9a5", "engine": "TOTAL", "field": "prefix_hits"},
-        {"label": "External Hit", "color": "#f4b860", "engine": "TOTAL", "field": "external_hits"},
+        {
+            "label": "Prompt Tokens",
+            "color": "#8ba7ff",
+            "engine": "TOTAL",
+            "field": "prompt_tokens",
+        },
+        {
+            "label": "Valid Tokens",
+            "color": "#42c8d7",
+            "engine": "TOTAL",
+            "field": "valid_tokens",
+        },
+        {
+            "label": "Prefix Hit",
+            "color": "#7bd9a5",
+            "engine": "TOTAL",
+            "field": "prefix_hits",
+        },
+        {
+            "label": "External Hit",
+            "color": "#f4b860",
+            "engine": "TOTAL",
+            "field": "external_hits",
+        },
     ]
-    charts = "".join([
+    chart_list = [
         _svg_chart(
             samples,
             "Window E2E hit rate",
-            "Each point is one refresh sample; lines are split when a metric is unavailable.",
+            "Each point is one refresh sample; lines split when data is unavailable.",
             hit_series,
             unit="%",
-        ),
+        )
+    ]
+    if show_npu:
+        chart_list.append(
+            _svg_chart(
+                samples,
+                "NPU AI Core compute load",
+                "Card-level AICore(%), averaged across the cards assigned to each Engine.",
+                npu_series,
+                unit="%",
+            )
+        )
+    chart_list.extend([
         _svg_chart(
             samples,
             "TOTAL token flow per window",
@@ -1177,16 +1676,22 @@ def render_html_report(
         _svg_chart(
             samples,
             "Average prompt length per window",
-            "Prompt Tokens ? Prompt Count for each Engine and the aggregate.",
+            "Prompt Tokens / Prompt Count for each Engine and the aggregate.",
             average_series,
         ),
     ])
+    charts = "".join(chart_list)
 
     summary_rows = []
     for row in session_rows:
         values = row["window"]
-        cells = [
-            row["engine"],
+        cells = [row["engine"]]
+        if show_npu:
+            cells.extend([
+                _format_npu_cards(row["npu_cards"]),
+                _format_load_summary(session_npu_stats.get(row["engine"])),
+            ])
+        cells.extend([
             _format_count(values["prompt_tokens"]),
             _format_count(values["prompt_count"]),
             _format_average(values["avg_prompt"]),
@@ -1194,9 +1699,11 @@ def render_html_report(
             _format_count(values["prefix_hits"]),
             _format_count(values["external_hits"]),
             _format_rate(row["window_rate"]),
-        ]
+        ])
         summary_rows.append(
-            "<tr>" + "".join(f"<td>{html.escape(cell)}</td>" for cell in cells) + "</tr>"
+            "<tr>"
+            + "".join(f"<td>{html.escape(cell)}</td>" for cell in cells)
+            + "</tr>"
         )
 
     final_total_rate = session_rows[-1]["total_rate"]
@@ -1224,7 +1731,7 @@ def render_html_report(
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Happy Infer ? Cache Flight Recorder</title>
+<title>Happy Infer &middot; Cache Flight Recorder</title>
 <style>
 :root {
   color-scheme: dark;
@@ -1264,7 +1771,7 @@ h1 { margin: 10px 0 8px; font-size: clamp(30px, 5vw, 64px); line-height: .96; le
 }
 .meta-grid, .kpi-grid { display: grid; gap: 12px; }
 .meta-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); margin: 18px 0 12px; }
-.kpi-grid { grid-template-columns: repeat(5, minmax(0, 1fr)); margin-bottom: 24px; }
+.kpi-grid { grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); margin-bottom: 24px; }
 .meta, .kpi { background: rgba(16, 32, 51, .92); border: 1px solid var(--line); padding: 15px 16px; min-width: 0; }
 .label { display: block; color: var(--muted); font-size: 11px; letter-spacing: .1em; text-transform: uppercase; margin-bottom: 8px; }
 .value { display: block; font-size: 18px; overflow-wrap: anywhere; }
@@ -1327,19 +1834,20 @@ footer { margin-top: 28px; padding-top: 16px; border-top: 1px solid var(--line);
 
   <section class="kpi-grid" aria-label="Session summary">
     <div class="kpi primary"><span class="label">Session E2E hit</span><span class="value">__SESSION_RATE__</span></div>
+    __NPU_KPI__
     <div class="kpi"><span class="label">Valid tokens</span><span class="value">__VALID_TOKENS__</span></div>
     <div class="kpi"><span class="label">Average prompt</span><span class="value">__AVG_PROMPT__</span></div>
     <div class="kpi"><span class="label">Prompt count</span><span class="value">__PROMPT_COUNT__</span></div>
     <div class="kpi"><span class="label">Samples / duration</span><span class="value">__SAMPLES__ / __DURATION__</span></div>
   </section>
 
-  <div class="section-label">01 ? Process trace</div>
+  <div class="section-label">01 &middot; Process trace</div>
   __CHARTS__
 
-  <div class="section-label">02 ? Session delta summary</div>
+  <div class="section-label">02 &middot; Session delta summary</div>
   <div class="table-shell">
     <table>
-      <thead><tr><th>Engine</th><th>Prompt Tokens</th><th>Prompt Count</th><th>Avg Prompt</th><th>Valid Tokens</th><th>Prefix Hit</th><th>External Hit</th><th>E2E Hit</th></tr></thead>
+      <thead><tr><th>Engine</th>__NPU_HEADERS__<th>Prompt Tokens</th><th>Prompt Count</th><th>Avg Prompt</th><th>Valid Tokens</th><th>Prefix Hit</th><th>External Hit</th><th>E2E Hit</th></tr></thead>
       <tbody>__SUMMARY_ROWS__</tbody>
     </table>
   </div>
@@ -1354,7 +1862,7 @@ footer { margin-top: 28px; padding-top: 16px; border-top: 1px solid var(--line);
     document.getElementById('raw-data').textContent = JSON.stringify(report, null, 2);
   </script>
   <footer>
-    Final cumulative E2E hit: __FINAL_TOTAL_RATE__ ? Raw append-only samples: __JSONL_NAME__<br>
+    Final cumulative E2E hit: __FINAL_TOTAL_RATE__ &middot; Raw append-only samples: __JSONL_NAME__<br>
     Session values are counter deltas between the first and final successful sample. Window charts use the configured rolling window and preserve counter-reset handling.
   </footer>
 </main>
@@ -1368,6 +1876,16 @@ footer { margin-top: 28px; padding-top: 16px; border-top: 1px solid var(--line);
         "__REFRESH__": html.escape(format_duration(refresh_seconds)),
         "__ENDPOINTS__": html.escape(endpoint_text),
         "__SESSION_RATE__": html.escape(_format_rate(session_total["window_rate"])),
+        "__NPU_KPI__": (
+            '<div class="kpi"><span class="label">NPU load avg/min/max</span>'
+            f'<span class="value">{html.escape(_format_load_summary(session_npu_stats.get("TOTAL")))}</span></div>'
+            if show_npu
+            else ""
+        ),
+        "__NPU_HEADERS__": (
+            "<th>NPU Cards</th><th>NPU Load Avg/Min/Max</th>"
+            if show_npu else ""
+        ),
         "__VALID_TOKENS__": html.escape(_format_count(session_values["valid_tokens"])),
         "__AVG_PROMPT__": html.escape(_format_average(session_values["avg_prompt"])),
         "__PROMPT_COUNT__": html.escape(_format_count(session_values["prompt_count"])),
@@ -1450,8 +1968,18 @@ def select_window_baseline(history, now, window_seconds):
     return history[0]
 
 
-def run_watch(endpoints, window_seconds, refresh_seconds, report_dir=Path("hit_rate_reports")):
+def run_watch(
+    endpoints,
+    window_seconds,
+    refresh_seconds,
+    report_dir=Path("hit_rate_reports"),
+    npu_load=False,
+    engine_npu_map=None,
+    npu_smi_bin="npu-smi",
+    proc_root=Path("/proc"),
+):
     history = deque()
+    npu_history = deque()
     last_snapshot = None
     last_baseline = None
     last_span = 0.0
@@ -1478,9 +2006,53 @@ def run_watch(endpoints, window_seconds, refresh_seconds, report_dir=Path("hit_r
         while True:
             started = time.monotonic()
             error = None
+            npu_error = None
             try:
                 snapshot = collect_metrics_snapshot(endpoints, quiet=True)
                 sampled_at = time.monotonic()
+                snapshot.npu_load_enabled = npu_load
+                if npu_load:
+                    if engine_npu_map:
+                        snapshot.npu_cards = dict(engine_npu_map)
+                        mapped_cards = sorted(
+                            {
+                                str(card)
+                                for cards in engine_npu_map.values()
+                                for card in cards
+                            },
+                            key=int,
+                        )
+                        snapshot.npu_cards["TOTAL"] = tuple(mapped_cards)
+                    try:
+                        loads, cards, npu_warning = collect_engine_npu_loads(
+                            snapshot,
+                            explicit_mapping=engine_npu_map,
+                            npu_smi_bin=npu_smi_bin,
+                            proc_root=proc_root,
+                        )
+                        snapshot.npu_loads = loads
+                        snapshot.npu_cards = cards
+                        npu_history.append((sampled_at, loads))
+                        window_stats = select_npu_load_window(
+                            npu_history,
+                            sampled_at,
+                            window_seconds,
+                        )
+                        snapshot.npu_load_window_avg = {
+                            engine: stats["avg"]
+                            for engine, stats in window_stats.items()
+                        }
+                        snapshot.npu_load_window_min = {
+                            engine: stats["min"]
+                            for engine, stats in window_stats.items()
+                        }
+                        snapshot.npu_load_window_max = {
+                            engine: stats["max"]
+                            for engine, stats in window_stats.items()
+                        }
+                        npu_error = npu_warning
+                    except NpuSmiError as exc:
+                        npu_error = str(exc)
                 history.append((sampled_at, snapshot))
                 baseline_at, baseline = select_window_baseline(
                     history, sampled_at, window_seconds
@@ -1502,7 +2074,7 @@ def run_watch(endpoints, window_seconds, refresh_seconds, report_dir=Path("hit_r
             except MetricsFetchError as exc:
                 error = str(exc)
 
-            warnings = [warning for warning in (error, report_error) if warning]
+            warnings = [warning for warning in (error, npu_error, report_error) if warning]
             display_error = " | ".join(warnings) or None
             if last_snapshot is None:
                 frame = (
@@ -1546,6 +2118,7 @@ def run_watch(endpoints, window_seconds, refresh_seconds, report_dir=Path("hit_r
                 recorder.first_snapshot,
                 recorder.last_snapshot,
                 duration,
+                summarize_report_npu_loads(recorder.samples),
             )
         )
         try:
@@ -1563,6 +2136,8 @@ def run_watch(endpoints, window_seconds, refresh_seconds, report_dir=Path("hit_r
     else:
         print("No successful samples; no HTML report generated.", file=sys.stderr)
     return None
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description="vLLM Prefix Cache 命中率统计（支持增量模式）")
     parser.add_argument('-H', '--host', default='localhost', help='vLLM 服务地址，默认 localhost')
@@ -1578,10 +2153,10 @@ def build_parser():
     )
     parser.add_argument(
         '--config',
-        dest='proxy_config',
+        dest='config_file',
         type=Path,
         metavar='FILE',
-        help='从指定文件的 Proxy 启动命令解析 --prefiller-hosts/ports，仅统计 P 实例',
+        help='读取 JSON 中的 IP/Port，或从 Proxy 启动命令解析 P 实例',
     )
     parser.add_argument('--inc', '--incremental', dest='incremental', action='store_true', help='增量模式：与上次运行结果做差，计算本次 benchmark 的命中率')
     parser.add_argument('-c', '--cache-file', default='.vllm_metrics_cache.json', help='增量模式下缓存文件路径，默认 .vllm_metrics_cache.json')
@@ -1594,9 +2169,9 @@ def build_parser():
     parser.add_argument(
         "--window",
         type=parse_duration,
-        default=5.0,
+        default=10.0,
         metavar="DURATION",
-        help="命中率时间窗口，支持 500ms/5s/1m，默认 5s",
+        help="命中率时间窗口，支持 500ms/5s/1m，默认 10s",
     )
     parser.add_argument(
         "--refresh",
@@ -1612,32 +2187,75 @@ def build_parser():
         metavar="DIR",
         help="watch 过程数据和 HTML 汇总报告目录，默认 hit_rate_reports",
     )
+    parser.add_argument(
+        "--npu-load",
+        action="store_true",
+        help="Collect per-Engine NPU AI Core compute load with npu-smi info",
+    )
+    parser.add_argument(
+        "--engine-npu-map",
+        action="append",
+        type=parse_engine_npu_map,
+        metavar="ENGINE=NPU[,NPU...]",
+        help="Explicit Engine-to-NPU mapping; repeat once per Engine",
+    )
+    parser.add_argument(
+        "--npu-smi-bin",
+        default="npu-smi",
+        metavar="PATH",
+        help="npu-smi executable name or path, default: npu-smi",
+    )
     return parser
 
 
 def main():
     parser = build_parser()
     args = parser.parse_args()
-    if args.proxy_config and args.endpoints:
+    if not args.watch and (args.npu_load or args.engine_npu_map):
+        parser.error("--npu-load/--engine-npu-map require --watch")
+
+    engine_npu_map = {}
+    card_owner = {}
+    for engine, cards in args.engine_npu_map or []:
+        if engine in engine_npu_map:
+            parser.error(f"duplicate NPU mapping for {engine}")
+        for card in cards:
+            previous_owner = card_owner.get(card)
+            if previous_owner is not None:
+                parser.error(
+                    f"NPU {card} is mapped to both {previous_owner} and {engine}"
+                )
+            card_owner[card] = engine
+        engine_npu_map[engine] = cards
+    npu_load_enabled = args.npu_load or bool(engine_npu_map)
+    if args.config_file and args.endpoints:
         parser.error("--config 不能与 --endpoint 同时使用")
     if args.watch and (args.incremental or args.reset_cache):
         parser.error("--watch 不能与 --incremental/--reset 同时使用")
     if args.watch and args.refresh > args.window:
         parser.error("--refresh 不能大于 --window，否则无法计算该时间窗口")
 
-    if args.proxy_config:
+    if args.config_file:
         try:
-            endpoints = parse_proxy_config_file(args.proxy_config)
+            endpoints = parse_config_file(args.config_file)
         except (OSError, ValueError) as exc:
-            parser.error(f"Proxy 配置文件解析失败: {exc}")
+            parser.error(f"配置文件解析失败: {exc}")
     else:
         endpoints = args.endpoints or [(args.host, args.port)]
 
     if len(endpoints) != len(set(endpoints)):
-        parser.error("发现重复的 P 实例地址")
+        parser.error("发现重复的 metrics 端点")
 
     if args.watch:
-        run_watch(endpoints, args.window, args.refresh, args.report_dir)
+        run_watch(
+            endpoints,
+            args.window,
+            args.refresh,
+            args.report_dir,
+            npu_load=npu_load_enabled,
+            engine_npu_map=engine_npu_map,
+            npu_smi_bin=args.npu_smi_bin,
+        )
         return
 
     try:

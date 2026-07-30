@@ -5,6 +5,7 @@ from unittest.mock import patch
 import argparse
 import contextlib
 import io
+import json
 import os
 import shutil
 import tempfile
@@ -17,7 +18,9 @@ from collect_e2e_hit_rate.collect_e2e_hit_rate import (
     load_cache,
     merge_and_print,
     namespace_metrics,
+    parse_config_file,
     parse_endpoint,
+    parse_json_config_text,
     parse_metrics,
     parse_proxy_config_file,
     parse_proxy_config_text,
@@ -288,6 +291,46 @@ class TestMultipleEndpoints(unittest.TestCase):
             output.getvalue(),
         )
 
+    def test_parse_json_config_single_endpoint(self):
+        config = '{"ip": "10.0.0.1", "port": 8000}'
+
+        endpoints = parse_json_config_text(config)
+
+        self.assertEqual(endpoints, [("10.0.0.1", 8000)])
+
+    def test_parse_json_config_multiple_endpoints(self):
+        config = json.dumps({
+            "endpoints": [
+                {"ip": "10.0.0.1", "port": 8000},
+                {"ip": "2001:db8::1", "port": 8001},
+            ]
+        })
+
+        endpoints = parse_json_config_text(config)
+
+        self.assertEqual(
+            endpoints,
+            [("10.0.0.1", 8000), ("2001:db8::1", 8001)],
+        )
+
+    def test_parse_json_config_rejects_missing_port(self):
+        with self.assertRaisesRegex(ValueError, "missing fields.*port"):
+            parse_json_config_text('{"ip": "10.0.0.1"}')
+
+    def test_parse_json_config_rejects_invalid_port(self):
+        with self.assertRaisesRegex(ValueError, "between 1 and 65535"):
+            parse_json_config_text('{"ip": "10.0.0.1", "port": 70000}')
+
+    def test_parse_config_file_auto_detects_json(self):
+        config = '{"ip": "10.0.0.8", "port": 8080}'
+        with tempfile.TemporaryDirectory(dir=os.getcwd()) as tmpdir:
+            config_file = os.path.join(tmpdir, "endpoints.json")
+            with open(config_file, "w", encoding="utf-8") as file:
+                file.write(config)
+            endpoints = parse_config_file(config_file)
+
+        self.assertEqual(endpoints, [("10.0.0.8", 8080)])
+
     def test_parse_proxy_config_uses_prefill_instances_only(self):
         config = "\n".join([
             "# python load_balance_proxy_server_example.py \\",
@@ -381,7 +424,12 @@ class TestMultipleEndpoints(unittest.TestCase):
 
     def test_parser_accepts_proxy_config_file(self):
         args = build_parser().parse_args(["--config", "start_proxy.sh"])
-        self.assertEqual(str(args.proxy_config), "start_proxy.sh")
+        self.assertEqual(str(args.config_file), "start_proxy.sh")
+
+    def test_parser_uses_ten_second_default_window(self):
+        args = build_parser().parse_args([])
+        self.assertEqual(args.window, 10.0)
+        self.assertEqual(args.refresh, 5.0)
 
 class TestArgumentParsing(unittest.TestCase):
     """参数解析：确保 dest 属性名与代码中使用的属性名一致"""
@@ -436,6 +484,11 @@ class TestArgumentParsing(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+    def test_parser_uses_ten_second_default_window(self):
+        args = build_parser().parse_args([])
+        self.assertEqual(args.window, 10.0)
+        self.assertEqual(args.refresh, 5.0)
 
 class TestArgumentParsing(unittest.TestCase):
     """参数解析：确保 dest 属性名与代码中使用的属性名一致"""

@@ -48,7 +48,10 @@ python collect_e2e_hit_rate.py \
 # 从指定文件中的 Proxy 启动命令解析 P 实例（不统计 D 实例）
 python collect_e2e_hit_rate.py --config .\start_proxy.sh
 
-# npu-smi 风格终端仪表盘（5s 窗口、5s 刷新）
+# 从 JSON 配置读取一个或多个 metrics 端点
+python collect_e2e_hit_rate.py --config .\endpoints.json
+
+# npu-smi 风格终端仪表盘（10s 窗口、5s 刷新）
 python collect_e2e_hit_rate.py -H localhost -p 8000 --watch
 
 # 10s 统计窗口，每 5s 刷新；时间支持 ms/s/m/h
@@ -56,7 +59,49 @@ python collect_e2e_hit_rate.py --config .\start_proxy.sh --watch --window 10s --
 
 # 自定义过程数据和 HTML 报告目录；Ctrl+C 后自动输出汇总报告
 python collect_e2e_hit_rate.py --watch --report-dir .\reports
+
+# 同时采集 NPU AI Core 计算负载；显式映射可重复指定
+python collect_e2e_hit_rate.py --watch --npu-load --engine-npu-map Engine0=0,1 --engine-npu-map Engine1=2,3
 ```
+
+### 8 机分布式 NPU 负载监控
+
+主节点从现有 Proxy 配置识别各 IP 上的 Engine，并实时显示远端 Agent 上报的 `AICore(%)` 计算负载：
+
+```bash
+python distributed_npu_server.py --config ./start_proxy.sh --watch
+```
+
+从节点默认连接 `http://happy-infer-master:9108`，并自动探测本机 IP，因此可无参数启动：
+
+```bash
+python distributed_npu_agent.py
+```
+
+需要先通过 DNS 或 `/etc/hosts` 将 `happy-infer-master` 解析到主节点 IP；也可以设置 `HAPPY_INFER_NPU_SERVER` 或显式传入 `--server` 覆盖默认地址。完整部署、自动分卡规则和终端效果参见 [`distributed_npu_monitor/README.md`](distributed_npu_monitor/README.md)。
+### JSON 端点配置
+
+单端点配置：
+
+```json
+{
+  "ip": "10.0.0.1",
+  "port": 8000
+}
+```
+
+多端点配置：
+
+```json
+{
+  "endpoints": [
+    {"ip": "10.0.0.1", "port": 8000},
+    {"ip": "10.0.0.2", "port": 8001}
+  ]
+}
+```
+
+`ip` 支持主机名、IPv4 和 IPv6，`port` 必须是 `1-65535` 之间的整数。`--config` 与 `--endpoint` 不能同时使用，重复端点会被拒绝。
 
 ### 参数说明
 
@@ -68,11 +113,14 @@ python collect_e2e_hit_rate.py --watch --report-dir .\reports
 | `-c`      | `--cache-file`  | str  | `.vllm_metrics_cache.json` | 增量模式下缓存文件路径                                         |
 | `--reset` | `--reset-cache` | flag | `False`                    | 重置缓存，将当前 metrics 保存为基线                              |
 | `-e`      | `--endpoint`    | str  | 无                         | vLLM `HOST:PORT`，可重复指定；设置后忽略 `-H/-p`                  |
-| 无        | `--config`       | path | 无                       | 包含 Proxy 启动命令的文件；支持相对路径，解析 P 实例配置             |
+| 无        | `--config`       | path | 无                       | JSON IP/Port 配置或 Proxy 启动命令文件；支持相对路径                 |
 | 无        | `--watch`        | flag | `False`                 | 启动持续刷新的终端可视化仪表盘                                  |
-| 无        | `--window`       | duration | `5s`                 | 窗口命中率周期，支持 `500ms`、`10s`、`1m`、`1h`              |
+| 无        | `--window`       | duration | `10s`                | 窗口命中率周期，支持 `500ms`、`10s`、`1m`、`1h`              |
 | 无        | `--refresh`      | duration | `5s`                 | 仪表盘刷新间隔；必须小于或等于窗口周期                             |
 | 无        | `--report-dir`   | path | `hit_rate_reports`       | `--watch` 过程数据与 Ctrl+C 汇总 HTML 的输出目录                 |
+| 无        | `--npu-load`     | flag | `False`                  | 使用 `npu-smi info` 采集每个 Engine 的 AI Core 计算负载          |
+| 无        | `--engine-npu-map` | str | 无                     | 显式指定 `Engine0=0,1`，可重复；指定后会自动启用 NPU 负载统计    |
+| 无        | `--npu-smi-bin`  | path | `npu-smi`                | `npu-smi` 可执行文件名或路径                                     |
 
 ### 可视化字段与计算方式
 
@@ -92,6 +140,19 @@ Prompt 直方图只在指标带 `engine` 标签或端点仅包含一个 Engine �
 
 窗口统计保存在进程内存中，不写缓存文件。窗口大于刷新间隔（例如 `--window 10s --refresh 5s`）时会保留多份采样快照；刚启动、尚未积累完整窗口时显示 `warming up`。若 vLLM 重启导致 counter 归零，窗口增量会自动按新进程当前值重新计算。
 
+### NPU AI Core 计算负载
+
+启用 `--npu-load` 后，仪表盘在每个 Engine 行增加 `NPU Cards` 和 `NPU Load Now/Avg/Min/Max`。这里读取的是 `npu-smi info` 的 `AICore(%)`，表示计算负载，不使用 Memory/HBM 显存占用字段：
+
+- `Now`：本次刷新时该 Engine 所有 NPU 卡 `AICore(%)` 的算术平均值；
+- `Avg`：当前 `--window` 内所有成功采样值的平均值；
+- `Min` / `Max`：当前 `--window` 内成功采样值的最小值和最大值；
+- `TOTAL`：所有已映射且不重复的 NPU 卡按卡平均，避免多卡 Engine 权重失真。
+
+脚本会先从 `npu-smi info` 的进程表取得 PID，再从 `/proc/<PID>/environ` 的 `VLLM_DP_RANK` / `VLLM_DP_RANK_LOCAL` 自动关联 DP Engine。环境变量不可见或自动映射不完整时，可用 `--engine-npu-map Engine0=0,1` 显式配置。一张卡不能映射给多个 Engine；发现冲突时会报错，符合每张卡仅属于一个 Engine 的部署约束。
+
+`Ctrl+C` 汇总表和 HTML 报告中的 Avg/Min/Max 覆盖整个监控会话；HTML 还会增加各 Engine 的 NPU AI Core 负载折线。部分芯片或运行模式下 `npu-smi` 可能无法提供有效 AICore 数据，此时仪表盘保留命中率统计并显示采集告警。
+
 ### 过程数据与 Ctrl+C 汇总报告
 
 窗口计算快照仍保存在进程内存中；此外，`--watch` 每次成功刷新时会向报告目录追加一条 JSONL 过程记录。记录包括采样时间、运行时长、实际窗口跨度，以及每个 Engine 和 `TOTAL` 的累计值、窗口值和命中率。抓取失败不会写入伪造样本，下一次成功刷新后继续记录。
@@ -106,6 +167,7 @@ HTML 报告包含：
 - 各 Engine 与 `TOTAL` 的窗口 E2E 命中率折线；
 - `TOTAL` 的 Prompt Tokens、Valid Tokens、Prefix Hit、External Hit 窗口趋势；
 - 各 Engine 的窗口平均 Prompt 长度折线；
+- 启用 NPU 负载采集时，各 Engine 的 AI Core 计算负载折线和会话级 Avg/Min/Max；
 - 本次监控区间的 Engine 汇总表、最终累计命中率和内嵌原始采样数据。
 
 ## 输出示例
@@ -174,12 +236,11 @@ External Prefix Cache (增量):
 ## 注意事项
 
 - ✅ 仅适用于 **vLLM**（指标名固定为 `vllm:prefix_cache_*`、`vllm:external_prefix_cache_*`）
-- ✅ 需要开启 `--enable-prefix-caching` 参数
 - ✅ 增量模式必须保证 vLLM 进程不重启，否则 metrics 归零，缓存文件将失效（建议 benchmark 前用 `--reset` 重置）
 - ✅ 多 DP 场景下，脚本会自动聚合所有 Engine 的指标，给出端到端总命中率
 - ✅ 多个 DP Engine 位于不同 IP/Port 时，可重复传入 `--endpoint`；任一端点抓取失败时整次统计失败，避免输出不完整命中率
 - ✅ 多端点输出使用 `IP:Port/EngineX` 区分同名 Engine；增量模式更换端点列表后应执行一次 `--reset`
-- ✅ `--config` 只解析启动命令中的 `--prefiller-hosts/ports`，完全忽略 `--decoder-hosts/ports`，不会修改或调用 Proxy 管理接口
+- ✅ `--config` 支持 JSON IP/Port 配置；指向 Proxy 启动命令时，只解析 `--prefiller-hosts/ports`，完全忽略 `--decoder-hosts/ports`
 - ✅ 支持文件内的静态 `name=value` / `export name=value` 以及当前环境变量；不会执行 `source`、`$()` 或反引号命令- ❌ 端到端实际查询数依赖 `external_prefix_cache_queries_total`；未启用 External Prefix Cache 时不能用该公式统计端到端命中率
 - ✅ 无需安装额外依赖，Python 标准库即可运行
 
