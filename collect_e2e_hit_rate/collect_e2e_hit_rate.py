@@ -447,12 +447,13 @@ def parse_engine_npu_map(value):
 
 
 def parse_npu_smi_info(text):
-    """Parse card-level AICore load and card/PID ownership from npu-smi info."""
-    card_loads = {}
-    card_pids = defaultdict(set)
+    """Parse logical-device (Die) load and device/PID ownership."""
+    device_loads = {}
+    device_pids = defaultdict(set)
     mode = None
     current_npu = None
     usage_npu = None
+    has_device_column = False
     bus_pattern = re.compile(
         r"\b[0-9A-Fa-f]{4}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}\.[0-9A-Fa-f]\b"
     )
@@ -468,7 +469,7 @@ def parse_npu_smi_info(text):
             re.IGNORECASE,
         )
         if usage_match and usage_npu is not None:
-            card_loads[usage_npu] = float(usage_match.group(1))
+            device_loads[usage_npu] = float(usage_match.group(1))
             continue
 
         stripped = raw_line.strip()
@@ -479,6 +480,9 @@ def parse_npu_smi_info(text):
         if "AICore(%)" in joined and "Bus-Id" in joined:
             mode = "device"
             current_npu = None
+            has_device_column = bool(
+                re.search(r"\bDevice\b", joined, re.IGNORECASE)
+            )
             continue
         if "Process id" in joined and "Process name" in joined:
             mode = "process"
@@ -500,16 +504,23 @@ def parse_npu_smi_info(text):
                 continue
             load_match = re.match(r"\s*(\d+(?:\.\d+)?)\b", cells[bus_index + 1])
             if load_match:
-                card_loads[current_npu] = float(load_match.group(1))
+                device_id = current_npu
+                if has_device_column:
+                    identifiers = re.findall(r"\d+", " ".join(cells[:bus_index]))
+                    if identifiers:
+                        # Device is the global logical ID used by the process
+                        # table; Chip is only local to the physical card.
+                        device_id = identifiers[-1]
+                device_loads[device_id] = float(load_match.group(1))
             continue
 
         if mode == "process" and len(cells) >= 2:
             npu_match = re.match(r"\s*(\d+)\b", cells[0])
             pid_match = re.match(r"\s*(\d+)\b", cells[1])
             if npu_match and pid_match:
-                card_pids[npu_match.group(1)].add(int(pid_match.group(1)))
+                device_pids[npu_match.group(1)].add(int(pid_match.group(1)))
 
-    return card_loads, dict(card_pids)
+    return device_loads, dict(device_pids)
 
 
 def fetch_npu_smi_info(npu_smi_bin="npu-smi", timeout=10.0):
@@ -904,7 +915,7 @@ def merge_distributed_npu_snapshot(current, distributed, endpoints):
     current.npu_load_window_min["TOTAL"] = total["min"]
     current.npu_load_window_max["TOTAL"] = total["max"]
     current.npu_cards["TOTAL"] = (
-        f"{len(qualified_cards)} cards",
+        f"{len(qualified_cards)} devices",
     )
 
     warnings = [
@@ -1323,7 +1334,7 @@ def render_dashboard(
     show_npu = any(row["npu_load_enabled"] for row in dashboard_rows)
     headers = ["Engine"]
     if show_npu:
-        headers.append("NPU Cards")
+        headers.append("NPU Devices")
     headers.extend([
         "Prompt Tokens T/W",
         "Prompt Count T/W",
@@ -1515,7 +1526,7 @@ def render_session_summary(
     show_npu = any(row["npu_load_enabled"] for row in session_rows)
     headers = ["Engine"]
     if show_npu:
-        headers.extend(["NPU Cards", "NPU Load Avg/Min/Max"])
+        headers.extend(["NPU Devices", "NPU Load Avg/Min/Max"])
     headers.extend([
         "Prompt Tokens",
         "Prompt Count",
@@ -1859,7 +1870,7 @@ def render_html_report(
             _svg_chart(
                 samples,
                 "NPU AI Core compute load",
-                "Card-level AICore(%), averaged across the cards assigned to each Engine.",
+                "Logical-device AICore(%), averaged across the devices assigned to each Engine.",
                 npu_series,
                 unit="%",
             )
@@ -2081,7 +2092,7 @@ footer { margin-top: 28px; padding-top: 16px; border-top: 1px solid var(--line);
             else ""
         ),
         "__NPU_HEADERS__": (
-            "<th>NPU Cards</th><th>NPU Load Avg/Min/Max</th>"
+            "<th>NPU Devices</th><th>NPU Load Avg/Min/Max</th>"
             if show_npu else ""
         ),
         "__VALID_TOKENS__": html.escape(_format_count(session_values["valid_tokens"])),

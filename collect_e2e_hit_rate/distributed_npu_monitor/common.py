@@ -46,11 +46,18 @@ def parse_engine_npu_map(value):
 
 
 def parse_npu_smi_info(text):
-    """Return card-level AICore loads from common npu-smi output variants."""
-    card_loads = {}
+    """Return logical-device (Die) AICore loads from npu-smi output.
+
+    Some multi-Die cards expose a global Device ID in addition to the
+    physical NPU and per-card Chip IDs. Prefer that Device ID when it is
+    present; otherwise retain the historical physical NPU ID behaviour.
+    """
+    device_loads = {}
+    table_rows = []
     mode = None
     current_npu = None
     usage_npu = None
+    has_device_column = False
     bus_pattern = re.compile(
         r"\b[0-9A-Fa-f]{4}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}\.[0-9A-Fa-f]\b"
     )
@@ -66,7 +73,7 @@ def parse_npu_smi_info(text):
             re.IGNORECASE,
         )
         if usage_match and usage_npu is not None:
-            card_loads[usage_npu] = float(usage_match.group(1))
+            device_loads[usage_npu] = float(usage_match.group(1))
             continue
 
         stripped = raw_line.strip()
@@ -77,6 +84,9 @@ def parse_npu_smi_info(text):
         if "AICore(%)" in joined and "Bus-Id" in joined:
             mode = "device"
             current_npu = None
+            has_device_column = bool(
+                re.search(r"\bDevice\b", joined, re.IGNORECASE)
+            )
             continue
         if "Process id" in joined and "Process name" in joined:
             mode = "process"
@@ -97,9 +107,40 @@ def parse_npu_smi_info(text):
             continue
         load_match = re.match(r"\s*(\d+(?:\.\d+)?)\b", cells[bus_index + 1])
         if load_match:
-            card_loads[current_npu] = float(load_match.group(1))
+            identifiers = re.findall(r"\d+", " ".join(cells[:bus_index]))
+            chip_id = identifiers[-1] if identifiers else "0"
+            device_id = chip_id if has_device_column else None
+            table_rows.append(
+                (current_npu, chip_id, device_id, float(load_match.group(1)))
+            )
 
-    return card_loads
+    if not table_rows:
+        return device_loads
+
+    if any(device_id is not None for _, _, device_id, _ in table_rows):
+        return {
+            (device_id if device_id is not None else npu_id): load
+            for npu_id, _, device_id, load in table_rows
+        }
+
+    rows_per_npu = defaultdict(int)
+    for npu_id, _, _, _ in table_rows:
+        rows_per_npu[npu_id] += 1
+    if any(count > 1 for count in rows_per_npu.values()):
+        ordered_rows = sorted(
+            enumerate(table_rows),
+            key=lambda item: (
+                int(item[1][0]),
+                int(item[1][1]),
+                item[0],
+            ),
+        )
+        return {
+            str(logical_id): row[3]
+            for logical_id, (_, row) in enumerate(ordered_rows)
+        }
+
+    return {npu_id: load for npu_id, _, _, load in table_rows}
 
 
 def normalize_node_ip(value):

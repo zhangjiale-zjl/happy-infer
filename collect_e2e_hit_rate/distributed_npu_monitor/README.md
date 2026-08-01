@@ -3,9 +3,9 @@
 这是一个轻量分布式 NPU 采集组件。推荐由 `collect_e2e_hit_rate.py --npu-master` 以独立子进程拉起 `distributed_npu_server.py`，将远端 NPU 负载、命中率终端表、过程数据和 HTML 折线报告放在一起；独立 Master 脚本仍保留用于调试。
 
 - 主节点从已有 Proxy `--config` 中解析 `--prefiller-hosts/--prefiller-ports`，得到每个 IP 上的 Engine 及其顺序；
-- 每个计算节点的 Agent 每 5 秒执行一次本机 `npu-smi info`，仅上报逐卡 `AICore(%)` 计算负载；
-- Collector 自动用“该 IP 的卡数 ÷ 该 IP 的 Engine 数量”计算每个 Engine 的卡数；
-- Engine 按 Proxy 配置顺序、NPU 按卡号升序连续映射，无需用户指定卡数；
+- 每个计算节点的 Agent 每 5 秒执行一次本机 `npu-smi info`，上报每个 NPU 逻辑设备（Die）的 `AICore(%)` 计算负载；
+- Collector 自动用“该 IP 的 NPU 逻辑设备数 ÷ 该 IP 的 Engine 数量”计算每个 Engine 的设备数；
+- Engine 按 Proxy 配置顺序、NPU 按全局 Device/Die ID 升序连续映射，无需用户指定数量；
 - 仅使用 Python 标准库，不接入 Prometheus。
 
 ## 最小启动示例
@@ -19,7 +19,7 @@ python collect_e2e_hit_rate/collect_e2e_hit_rate.py \
   --npu-master
 ```
 
-Master 与 collect 保持为两个独立文件和进程，默认监听 `0.0.0.0:9108`；collect 仅通过 HTTP JSON API 读取它的快照。终端中每个命中率 Engine 行直接显示远端 NPU Cards 和 AICore Now/Avg/Min/Max；每次刷新也写入 JSONL，`Ctrl+C` 后生成包含 NPU 折线的 HTML 报告。
+Master 与 collect 保持为两个独立文件和进程，默认监听 `0.0.0.0:9108`；collect 仅通过 HTTP JSON API 读取它的快照。终端中每个命中率 Engine 行直接显示远端 NPU Devices 和 AICore Now/Avg/Min/Max；每次刷新也写入 JSONL，`Ctrl+C` 后生成包含 NPU 折线的 HTML 报告。
 
 8 个计算节点各自无参数启动 Agent：
 
@@ -81,17 +81,17 @@ Proxy 顺序 2: 10.0.0.11:8001 -> Engine1:8001 -> NPU 4,5,6,7
 Happy Infer - Distributed NPU Monitor
 Updated: 2026-07-30 20:45:00  Window: 10s  Refresh: 5s  Nodes: 8/8
 
-+-------------+--------------+-----------+--------------------------------+---------+-------+------+
-| IP          | Engine       | NPU Cards | NPU Load Now/Avg/Min/Max       | Samples | Agent | Age  |
-+-------------+--------------+-----------+--------------------------------+---------+-------+------+
-| 10.0.0.11   | Engine0:8000 | 0,1,2,3   | 63.0% / 58.4% / 42.0% / 81.0% | 3       | OK    | 1.2s |
-| 10.0.0.11   | Engine1:8001 | 4,5,6,7   | 71.0% / 69.2% / 55.0% / 88.0% | 3       | OK    | 1.2s |
-| 10.0.0.12   | Engine0      | 0,1,2,3   | 66.0% / 62.5% / 48.0% / 79.0% | 3       | OK    | 0.9s |
-| TOTAL       | --           | 32 cards  | 67.0% / 63.8% / 49.0% / 84.5% | 24      | OK    | --   |
-+-------------+--------------+-----------+--------------------------------+---------+-------+------+
++-------------+--------------+-------------------------+--------------------------------+---------+-------+------+
+| IP          | Engine       | NPU Devices             | NPU Load Now/Avg/Min/Max       | Samples | Agent | Age  |
++-------------+--------------+-------------------------+--------------------------------+---------+-------+------+
+| 10.0.0.11   | Engine0:8000 | 0,1,2,3,4,5,6,7         | 63.0% / 58.4% / 42.0% / 81.0% | 3       | OK    | 1.2s |
+| 10.0.0.11   | Engine1:8001 | 8,9,10,11,12,13,14,15  | 71.0% / 69.2% / 55.0% / 88.0% | 3       | OK    | 1.2s |
+| 10.0.0.12   | Engine0      | 0,1,2,3                 | 66.0% / 62.5% / 48.0% / 79.0% | 3       | OK    | 0.9s |
+| TOTAL       | --           | 32 devices              | 67.0% / 63.8% / 49.0% / 84.5% | 24      | OK    | --   |
++-------------+--------------+-------------------------+--------------------------------+---------+-------+------+
 ```
 
-`NPU Load` 始终表示 `AICore(%)` 计算负载，不是显存占用。`Ctrl+C` 会同时停止终端刷新和 HTTP Collector。
+`NPU Load` 始终表示 `AICore(%)` 计算负载，不是显存占用。多 Die 设备优先采用 `Device` ID；没有 `Device` 列时，Agent 会根据同一 NPU 下的多个 `Chip` 行生成连续 Die ID。`Ctrl+C` 会同时停止终端刷新和 HTTP Collector。
 
 ## 常用参数
 

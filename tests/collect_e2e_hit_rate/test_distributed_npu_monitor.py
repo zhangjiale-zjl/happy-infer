@@ -62,6 +62,37 @@ class TestNpuProtocol(unittest.TestCase):
 """
         self.assertEqual(parse_npu_smi_info(output), {"0": 37.0, "1": 61.0})
 
+    def test_parses_global_device_ids_for_multi_die_cards(self):
+        output = """
+| NPU Name | Health | Power(W) Temp(C) | | | |
+| Chip | Device | Bus-Id | AICore(%) | HBM-Usage(MB) |
+| 0 910B | OK | 180.0 42 | | | |
+| | 0 | 0 | 0000:81:00.0 | 11 | 50000 / 65536 |
+| | 1 | 1 | 0000:82:00.0 | 22 | 50000 / 65536 |
+| 1 910B | OK | 181.0 43 | | | |
+| | 0 | 2 | 0000:83:00.0 | 33 | 50000 / 65536 |
+| | 1 | 3 | 0000:84:00.0 | 44 | 50000 / 65536 |
+"""
+        self.assertEqual(
+            parse_npu_smi_info(output),
+            {"0": 11.0, "1": 22.0, "2": 33.0, "3": 44.0},
+        )
+
+    def test_synthesizes_die_ids_when_device_column_is_absent(self):
+        output = """
+| NPU Name | Health | Power(W) Temp(C) | Bus-Id | AICore(%) | HBM-Usage(MB) |
+| 0 910B | OK | 180.0 42 | | | |
+| | 0 | 0000:81:00.0 | 11 | 50000 / 65536 |
+| | 1 | 0000:82:00.0 | 22 | 50000 / 65536 |
+| 1 910B | OK | 181.0 43 | | | |
+| | 0 | 0000:83:00.0 | 33 | 50000 / 65536 |
+| | 1 | 0000:84:00.0 | 44 | 50000 / 65536 |
+"""
+        self.assertEqual(
+            parse_npu_smi_info(output),
+            {"0": 11.0, "1": 22.0, "2": 33.0, "3": 44.0},
+        )
+
     def test_default_engine_uses_all_reported_cards(self):
         payload = sample("10.0.0.11", 20.0)
         payload["npu_loads"]["1"] = 30.0
@@ -147,6 +178,32 @@ class TestProxyEngineLayout(unittest.TestCase):
         self.assertAlmostEqual(rows["Engine0:8000"]["now"], 20.0)
         self.assertEqual(rows["Engine1:8001"]["npu_cards"], ["2", "3"])
         self.assertAlmostEqual(rows["Engine1:8001"]["now"], 60.0)
+
+    def test_splits_sixteen_dies_across_two_proxy_engines(self):
+        layout = build_engine_layout(
+            [("10.0.0.11", 8000), ("10.0.0.11", 8001)]
+        )
+        store = ClusterStore(engine_layout=layout)
+        payload = sample("10.0.0.11", 0.0)
+        payload["npu_loads"] = {
+            str(device): float(device)
+            for device in range(16)
+        }
+        payload["engine_npu_map"] = {}
+        store.submit(payload)
+
+        rows = {
+            row["engine"]: row
+            for row in store.snapshot(window_seconds=10.0)["rows"]
+        }
+        self.assertEqual(
+            rows["Engine0:8000"]["npu_cards"],
+            [str(device) for device in range(8)],
+        )
+        self.assertEqual(
+            rows["Engine1:8001"]["npu_cards"],
+            [str(device) for device in range(8, 16)],
+        )
 
     def test_rejects_card_count_that_cannot_be_evenly_divided(self):
         layout = build_engine_layout(

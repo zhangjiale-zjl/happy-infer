@@ -151,12 +151,14 @@ Prompt 直方图只在指标带 `engine` 标签或端点仅包含一个 Engine �
 
 ### NPU AI Core 计算负载
 
-启用本机 `--npu-load` 或分布式 `--npu-master` 后，仪表盘在每个 Engine 行增加 `NPU Cards` 和 `NPU Load Now/Avg/Min/Max`。这里读取的是 `npu-smi info` 的 `AICore(%)`，表示计算负载，不使用 Memory/HBM 显存占用字段：
+启用本机 `--npu-load` 或分布式 `--npu-master` 后，仪表盘在每个 Engine 行增加 `NPU Devices` 和 `NPU Load Now/Avg/Min/Max`。这里读取的是 `npu-smi info` 的 `AICore(%)`，表示计算负载，不使用 Memory/HBM 显存占用字段：
 
-- `Now`：本次刷新时该 Engine 所有 NPU 卡 `AICore(%)` 的算术平均值；
+- `Now`：本次刷新时该 Engine 所有 NPU 逻辑设备 `AICore(%)` 的算术平均值；
 - `Avg`：当前 `--window` 内所有成功采样值的平均值；
 - `Min` / `Max`：当前 `--window` 内成功采样值的最小值和最大值；
-- `TOTAL`：所有已映射且不重复的 NPU 卡按卡平均，避免多卡 Engine 权重失真。
+- `TOTAL`：所有已映射且不重复的 NPU 逻辑设备按设备平均，避免多卡 Engine 权重失真。
+
+多 Die 机型优先使用 `npu-smi info` 的全局 `Device` ID；若输出没有 `Device` 列，但同一物理 NPU 下存在多个 `Chip` 行，Agent 会按 NPU/Chip 顺序生成连续 Die ID。例如 8 卡 16 Die、单节点 2 个 Engine 会自动映射为 `Engine0=0-7`、`Engine1=8-15`。
 
 脚本会先从 `npu-smi info` 的进程表取得 PID，再从 `/proc/<PID>/environ` 的 `VLLM_DP_RANK` / `VLLM_DP_RANK_LOCAL` 自动关联 DP Engine。环境变量不可见或自动映射不完整时，可用 `--engine-npu-map Engine0=0,1` 显式配置。一张卡不能映射给多个 Engine；发现冲突时会报错，符合每张卡仅属于一个 Engine 的部署约束。
 

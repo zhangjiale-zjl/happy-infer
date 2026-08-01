@@ -95,12 +95,12 @@ class ClusterStore:
         cards_per_engine, remainder = divmod(len(cards), engine_count)
         if remainder:
             raise ProtocolError(
-                f"node_ip {sample['node_ip']} reports {len(cards)} NPU cards, "
+                f"node_ip {sample['node_ip']} reports {len(cards)} NPU devices, "
                 f"which cannot be evenly divided across {engine_count} Proxy Engines"
             )
         if cards_per_engine == 0:
             raise ProtocolError(
-                f"node_ip {sample['node_ip']} has fewer NPU cards than Proxy Engines"
+                f"node_ip {sample['node_ip']} has fewer NPU devices than Proxy Engines"
             )
 
         mapping = {}
@@ -357,7 +357,7 @@ def render_terminal(snapshot, listen, port, refresh_seconds):
     headers = [
         "IP",
         "Engine",
-        "NPU Cards",
+        "NPU Devices",
         "NPU Load Now/Avg/Min/Max",
         "Samples",
         "Agent",
@@ -403,7 +403,7 @@ def render_terminal(snapshot, listen, port, refresh_seconds):
         [
             "TOTAL",
             "--",
-            f"{card_count} cards",
+            f"{card_count} devices",
             " / ".join(_format_load(total[key]) for key in ("now", "avg", "min", "max")),
             total["samples"],
             total["state"].upper(),
@@ -495,7 +495,7 @@ DASHBOARD_HTML = r'''<!doctype html>
 <header class="mast"><div><div class="eyebrow">Cluster flight recorder / AI Core</div><h1>Distributed NPU Monitor</h1></div><div class="coverage"><strong id="coverage">0 / 0</strong><span>active nodes</span></div></header>
 <div class="toolbar"><label for="window">Statistics window</label><select id="window"><option value="10s">10 seconds</option><option value="30s">30 seconds</option><option value="1m">1 minute</option><option value="5m">5 minutes</option></select><span class="stamp" id="stamp">Waiting for samples</span></div>
 <div class="notice" id="notice" role="alert"></div>
-<div class="table-wrap"><table><thead><tr><th>IP</th><th>Engine</th><th>NPU cards</th><th>Now / Avg / Min / Max</th><th>Samples</th><th>Agent</th><th>Age</th></tr></thead><tbody id="rows"><tr><td colspan="7" class="empty">No Agent sample received yet.</td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th>IP</th><th>Engine</th><th>NPU devices</th><th>Now / Avg / Min / Max</th><th>Samples</th><th>Agent</th><th>Age</th></tr></thead><tbody id="rows"><tr><td colspan="7" class="empty">No Agent sample received yet.</td></tr></tbody></table></div>
 <div class="foot"><span>Values are AICore(%), not memory usage.</span><span id="counts">accepted 0 · rejected 0</span></div>
 </main>
 <script>

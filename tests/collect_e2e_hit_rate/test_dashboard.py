@@ -379,7 +379,7 @@ class TestDistributedNpuDashboard(unittest.TestCase):
             30.0,
         )
         self.assertEqual(current.npu_loads["TOTAL"], 50.0)
-        self.assertEqual(current.npu_cards["TOTAL"], ("4 cards",))
+        self.assertEqual(current.npu_cards["TOTAL"], ("4 devices",))
         rows = build_dashboard_rows(current, current)
         first = rows[0]
         self.assertEqual(first["npu_load_now"], 30.0)
@@ -408,6 +408,24 @@ class TestNpuComputeLoad(unittest.TestCase):
         loads, pids = parse_npu_smi_info(output)
         self.assertEqual(loads, {"0": 37.0, "1": 61.0})
         self.assertEqual(pids, {"0": {1234}, "1": {5678}})
+
+    def test_parse_multi_die_npu_smi_uses_global_device_ids(self):
+        output = """
+| NPU Name | Health | Power(W) Temp(C) | | | |
+| Chip | Device | Bus-Id | AICore(%) | HBM-Usage(MB) |
+| 0 910B | OK | 180.0 42 | | | |
+| | 0 | 0 | 0000:81:00.0 | 11 | 50000 / 65536 |
+| | 1 | 1 | 0000:82:00.0 | 22 | 50000 / 65536 |
+| 1 910B | OK | 181.0 43 | | | |
+| | 0 | 2 | 0000:83:00.0 | 33 | 50000 / 65536 |
+| | 1 | 3 | 0000:84:00.0 | 44 | 50000 / 65536 |
+"""
+        loads, pids = parse_npu_smi_info(output)
+        self.assertEqual(
+            loads,
+            {"0": 11.0, "1": 22.0, "2": 33.0, "3": 44.0},
+        )
+        self.assertEqual(pids, {})
 
     def test_parse_explicit_engine_card_mapping(self):
         self.assertEqual(
