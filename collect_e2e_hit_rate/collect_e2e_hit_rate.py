@@ -723,6 +723,200 @@ class MetricsSnapshot:
     npu_load_enabled: bool = False
 
 
+def _npu_master_api_base(listen, port):
+    connect_host = listen
+    if listen == "0.0.0.0":
+        connect_host = "127.0.0.1"
+    elif listen == "::":
+        connect_host = "::1"
+    return f"http://{format_endpoint(connect_host, port)}"
+
+
+def fetch_distributed_npu_snapshot(api_base, window_seconds, timeout=2.0):
+    url = (
+        api_base.rstrip("/")
+        + "/api/v1/snapshot?window="
+        + format_duration(window_seconds)
+    )
+    try:
+        with urlopen(url, timeout=timeout) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except (OSError, TimeoutError, ValueError, json.JSONDecodeError) as exc:
+        raise MetricsFetchError(f"cannot fetch distributed NPU snapshot: {exc}") from exc
+
+
+def start_distributed_npu_master_process(
+    config_file,
+    refresh_seconds,
+    listen="0.0.0.0",
+    port=9108,
+    stale_after=15.0,
+    token=None,
+    verify_source_ip=False,
+    startup_timeout=5.0,
+):
+    """Launch the standalone Master script and wait for its HTTP API."""
+    script = Path(__file__).with_name("distributed_npu_server.py")
+    command = [
+        sys.executable,
+        str(script),
+        "--config",
+        str(Path(config_file).resolve()),
+        "--listen",
+        str(listen),
+        "--port",
+        str(port),
+        "--refresh",
+        format_duration(refresh_seconds),
+        "--stale-after",
+        format_duration(stale_after),
+    ]
+    if verify_source_ip:
+        command.append("--verify-source-ip")
+    child_environment = os.environ.copy()
+    if token:
+        child_environment["HAPPY_INFER_NPU_TOKEN"] = token
+    process = subprocess.Popen(
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=child_environment,
+    )
+    api_base = _npu_master_api_base(listen, port)
+    health_url = api_base + "/healthz"
+    deadline = time.monotonic() + startup_timeout
+    while time.monotonic() < deadline:
+        exit_code = process.poll()
+        if exit_code is not None:
+            detail = process.stderr.read().strip() if process.stderr else ""
+            if process.stderr:
+                process.stderr.close()
+            raise OSError(
+                f"distributed NPU Master exited with {exit_code}"
+                + (f": {detail}" if detail else "")
+            )
+        try:
+            with urlopen(health_url, timeout=0.5):
+                return process, api_base
+        except (OSError, TimeoutError):
+            time.sleep(0.1)
+
+    stop_distributed_npu_master_process(process)
+    raise OSError(
+        f"distributed NPU Master did not become ready at {api_base} "
+        f"within {startup_timeout:g}s"
+    )
+
+
+def stop_distributed_npu_master_process(process):
+    if process is None:
+        return
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=2.0)
+    if process.stderr:
+        process.stderr.close()
+
+def build_distributed_npu_engine_aliases(endpoints):
+    """Map Master row identities to the Engine names used by collect metrics."""
+    try:
+        from .distributed_npu_monitor.common import normalize_node_ip
+    except ImportError:
+        from distributed_npu_monitor.common import normalize_node_ip
+
+    normalized = [
+        (normalize_node_ip(host), int(port))
+        for host, port in endpoints
+    ]
+    by_ip = defaultdict(list)
+    for node_ip, port in normalized:
+        by_ip[node_ip].append(port)
+
+    aliases = {}
+    positions = defaultdict(int)
+    multiple_endpoints = len(normalized) > 1
+    for node_ip, port in normalized:
+        index = positions[node_ip]
+        positions[node_ip] += 1
+        source = (
+            "Engine0"
+            if len(by_ip[node_ip]) == 1
+            else f"Engine{index}:{port}"
+        )
+        target = "Engine0"
+        if multiple_endpoints:
+            target = f"{format_endpoint(node_ip, port)}/Engine0"
+        aliases[(node_ip, source)] = target
+    return aliases
+
+
+def merge_distributed_npu_snapshot(current, distributed, endpoints):
+    """Merge a distributed Master snapshot into the collect dashboard snapshot."""
+    aliases = build_distributed_npu_engine_aliases(endpoints)
+    known_engines = {
+        _display_engine_name(engine)
+        for engine in set(current.prefix) | set(current.external)
+    }
+    current.npu_load_enabled = True
+    unmatched = []
+    qualified_cards = []
+
+    for row in distributed["rows"]:
+        source = (row["node_ip"], row["engine"])
+        target = aliases.get(source)
+        if target not in known_engines:
+            candidates = []
+            if len(known_engines) == 1 and len(endpoints) == 1:
+                candidates = list(known_engines)
+            elif target and "/" in target:
+                endpoint = target.rsplit("/", 1)[0]
+                candidates = [
+                    engine
+                    for engine in known_engines
+                    if engine.startswith(endpoint + "/")
+                ]
+            if len(candidates) == 1:
+                target = candidates[0]
+        if target not in known_engines:
+            unmatched.append(f"{row['node_ip']}/{row['engine']}")
+            continue
+
+        current.npu_loads[target] = row["now"]
+        current.npu_load_window_avg[target] = row["avg"]
+        current.npu_load_window_min[target] = row["min"]
+        current.npu_load_window_max[target] = row["max"]
+        current.npu_cards[target] = tuple(row["npu_cards"])
+        qualified_cards.extend(
+            f"{row['node_ip']}/{card}" for card in row["npu_cards"]
+        )
+
+    total = distributed["total"]
+    current.npu_loads["TOTAL"] = total["now"]
+    current.npu_load_window_avg["TOTAL"] = total["avg"]
+    current.npu_load_window_min["TOTAL"] = total["min"]
+    current.npu_load_window_max["TOTAL"] = total["max"]
+    current.npu_cards["TOTAL"] = (
+        f"{len(qualified_cards)} cards",
+    )
+
+    warnings = [
+        f"{node['node_ip']}={node['state'].upper()}"
+        + (f" ({node['error']})" if node.get("error") else "")
+        for node in distributed["nodes"]
+        if node["state"] != "ok"
+    ]
+    if unmatched:
+        warnings.append("unmatched Engine: " + ",".join(unmatched))
+    return "distributed NPU: " + " | ".join(warnings) if warnings else None
+
 def collect_metrics_snapshot(endpoints, quiet=False):
     """Fetch and combine cache and request counters from all endpoints."""
     prefix = {}
@@ -1122,13 +1316,14 @@ def render_dashboard(
     refresh_seconds,
     error=None,
     recording_path=None,
+    npu_master_status=None,
 ):
     """Render an npu-smi-like, dependency-free terminal table."""
     dashboard_rows = build_dashboard_rows(current, baseline)
     show_npu = any(row["npu_load_enabled"] for row in dashboard_rows)
     headers = ["Engine"]
     if show_npu:
-        headers.extend(["NPU Cards", "NPU Load Now/Avg/Min/Max"])
+        headers.append("NPU Cards")
     headers.extend([
         "Prompt Tokens T/W",
         "Prompt Count T/W",
@@ -1138,21 +1333,15 @@ def render_dashboard(
         "External Hit T/W",
         "E2E Hit T/W",
     ])
+    if show_npu:
+        headers.append("NPU Load Now/Avg/Min/Max")
     table_rows = []
     for row in dashboard_rows:
         total = row["total"]
         window = row["window"]
         values = [row["engine"]]
         if show_npu:
-            values.extend([
-                _format_npu_cards(row["npu_cards"]),
-                _format_load_stats(
-                    row["npu_load_now"],
-                    row["npu_load_avg"],
-                    row["npu_load_min"],
-                    row["npu_load_max"],
-                ),
-            ])
+            values.append(_format_npu_cards(row["npu_cards"]))
         values.extend([
             _format_pair(
                 total["prompt_tokens"], window["prompt_tokens"], _format_count
@@ -1164,6 +1353,13 @@ def render_dashboard(
             _format_pair(total["external_hits"], window["external_hits"], _format_count),
             _format_pair(row["total_rate"], row["window_rate"], _format_rate),
         ])
+        if show_npu:
+            values.append(_format_load_stats(
+                row["npu_load_now"],
+                row["npu_load_avg"],
+                row["npu_load_min"],
+                row["npu_load_max"],
+            ))
         table_rows.append(values)
     widths = [len(header) for header in headers]
     for row in table_rows:
@@ -1187,6 +1383,8 @@ def render_dashboard(
             f"Refresh: {format_duration(refresh_seconds)}"
         ),
     ]
+    if npu_master_status:
+        lines.append(npu_master_status)
     if sample_span + 1e-9 < window_seconds:
         lines.append("Status: warming up the configured window")
     if error:
@@ -1977,13 +2175,38 @@ def run_watch(
     engine_npu_map=None,
     npu_smi_bin="npu-smi",
     proc_root=Path("/proc"),
+    npu_master=False,
+    npu_master_config=None,
+    npu_master_listen="0.0.0.0",
+    npu_master_port=9108,
+    npu_master_stale_after=15.0,
+    npu_master_token=None,
+    npu_master_verify_source_ip=False,
 ):
     history = deque()
     npu_history = deque()
     last_snapshot = None
     last_baseline = None
     last_span = 0.0
+    last_master_snapshot = None
     report_error = None
+    master_process = None
+    master_api = None
+
+    if npu_master:
+        master_process, master_api = start_distributed_npu_master_process(
+            npu_master_config,
+            refresh_seconds,
+            listen=npu_master_listen,
+            port=npu_master_port,
+            stale_after=npu_master_stale_after,
+            token=(
+                npu_master_token
+                or os.environ.get("HAPPY_INFER_NPU_TOKEN")
+            ),
+            verify_source_ip=npu_master_verify_source_ip,
+        )
+
     try:
         recorder = WatchReportRecorder(
             report_dir,
@@ -2010,8 +2233,21 @@ def run_watch(
             try:
                 snapshot = collect_metrics_snapshot(endpoints, quiet=True)
                 sampled_at = time.monotonic()
-                snapshot.npu_load_enabled = npu_load
-                if npu_load:
+                snapshot.npu_load_enabled = npu_load or npu_master
+                if npu_master:
+                    try:
+                        last_master_snapshot = fetch_distributed_npu_snapshot(
+                            master_api,
+                            window_seconds,
+                        )
+                        npu_error = merge_distributed_npu_snapshot(
+                            snapshot,
+                            last_master_snapshot,
+                            endpoints,
+                        )
+                    except MetricsFetchError as exc:
+                        npu_error = str(exc)
+                elif npu_load:
                     if engine_npu_map:
                         snapshot.npu_cards = dict(engine_npu_map)
                         mapped_cards = sorted(
@@ -2076,6 +2312,14 @@ def run_watch(
 
             warnings = [warning for warning in (error, npu_error, report_error) if warning]
             display_error = " | ".join(warnings) or None
+            master_status = None
+            if last_master_snapshot is not None:
+                master_status = (
+                    f"NPU Master: {master_api}  "
+                    f"Nodes: {last_master_snapshot['active_nodes']}/"
+                    f"{last_master_snapshot['expected_nodes']}  "
+                    f"State: {last_master_snapshot['cluster_state'].upper()}"
+                )
             if last_snapshot is None:
                 frame = (
                     "Happy Infer - End-to-End Prefix Cache Monitor\n"
@@ -2093,6 +2337,7 @@ def run_watch(
                     recording_path=(
                         recorder.jsonl_path if recorder and recording_active else None
                     ),
+                    npu_master_status=master_status,
                 )
 
             if interactive:
@@ -2103,6 +2348,7 @@ def run_watch(
     except KeyboardInterrupt:
         pass
     finally:
+        stop_distributed_npu_master_process(master_process)
         if interactive:
             sys.stdout.write("\033[?25h\n")
             sys.stdout.flush()
@@ -2136,7 +2382,6 @@ def run_watch(
     else:
         print("No successful samples; no HTML report generated.", file=sys.stderr)
     return None
-
 
 def build_parser():
     parser = argparse.ArgumentParser(description="vLLM Prefix Cache 命中率统计（支持增量模式）")
@@ -2190,7 +2435,43 @@ def build_parser():
     parser.add_argument(
         "--npu-load",
         action="store_true",
-        help="Collect per-Engine NPU AI Core compute load with npu-smi info",
+        help="Collect local per-Engine NPU AI Core load with npu-smi info",
+    )
+    parser.add_argument(
+        "--npu-master",
+        action="store_true",
+        help="Start the distributed NPU Master and merge its data into --watch",
+    )
+    parser.add_argument(
+        "--npu-master-listen",
+        default="0.0.0.0",
+        metavar="IP",
+        help="distributed NPU Master listen address, default 0.0.0.0",
+    )
+    parser.add_argument(
+        "--npu-master-port",
+        type=int,
+        default=9108,
+        metavar="PORT",
+        help="distributed NPU Master port, default 9108",
+    )
+    parser.add_argument(
+        "--npu-master-stale-after",
+        type=parse_duration,
+        default=15.0,
+        metavar="DURATION",
+        help="mark an Agent stale after this duration, default 15s",
+    )
+    parser.add_argument(
+        "--npu-master-token",
+        default=None,
+        metavar="TOKEN",
+        help="shared Agent token; prefer HAPPY_INFER_NPU_TOKEN",
+    )
+    parser.add_argument(
+        "--npu-master-verify-source-ip",
+        action="store_true",
+        help="require the Agent TCP source IP to match its reported node_ip",
     )
     parser.add_argument(
         "--engine-npu-map",
@@ -2211,8 +2492,14 @@ def build_parser():
 def main():
     parser = build_parser()
     args = parser.parse_args()
-    if not args.watch and (args.npu_load or args.engine_npu_map):
-        parser.error("--npu-load/--engine-npu-map require --watch")
+    if not args.watch and (args.npu_load or args.engine_npu_map or args.npu_master):
+        parser.error("--npu-load/--engine-npu-map/--npu-master require --watch")
+    if args.npu_master and not args.config_file:
+        parser.error("--npu-master requires --config")
+    if args.npu_master and (args.npu_load or args.engine_npu_map):
+        parser.error("--npu-master cannot be combined with local --npu-load mapping")
+    if not 1 <= args.npu_master_port <= 65535:
+        parser.error("--npu-master-port must be between 1 and 65535")
 
     engine_npu_map = {}
     card_owner = {}
@@ -2247,15 +2534,25 @@ def main():
         parser.error("发现重复的 metrics 端点")
 
     if args.watch:
-        run_watch(
-            endpoints,
-            args.window,
-            args.refresh,
-            args.report_dir,
-            npu_load=npu_load_enabled,
-            engine_npu_map=engine_npu_map,
-            npu_smi_bin=args.npu_smi_bin,
-        )
+        try:
+            run_watch(
+                endpoints,
+                args.window,
+                args.refresh,
+                args.report_dir,
+                npu_load=npu_load_enabled,
+                engine_npu_map=engine_npu_map,
+                npu_smi_bin=args.npu_smi_bin,
+                npu_master=args.npu_master,
+                npu_master_config=args.config_file,
+                npu_master_listen=args.npu_master_listen,
+                npu_master_port=args.npu_master_port,
+                npu_master_stale_after=args.npu_master_stale_after,
+                npu_master_token=args.npu_master_token,
+                npu_master_verify_source_ip=args.npu_master_verify_source_ip,
+            )
+        except (OSError, ValueError) as exc:
+            parser.exit(1, f"cannot start distributed NPU Master: {exc}\n")
         return
 
     try:

@@ -66,11 +66,16 @@ python collect_e2e_hit_rate.py --watch --npu-load --engine-npu-map Engine0=0,1 -
 
 ### 8 机分布式 NPU 负载监控
 
-主节点从现有 Proxy 配置识别各 IP 上的 Engine，并实时显示远端 Agent 上报的 `AICore(%)` 计算负载：
+主节点由 `collect_e2e_hit_rate.py` 以独立子进程拉起 `distributed_npu_server.py`，并把远端 `AICore(%)` 合并进同一张命中率仪表盘：
 
 ```bash
-python distributed_npu_server.py --config ./start_proxy.sh --watch
+python collect_e2e_hit_rate.py \
+  --config ./start_proxy.sh \
+  --watch \
+  --npu-master
 ```
+
+Master 默认监听 `0.0.0.0:9108`，与 collect 保持为两个独立脚本/进程；collect 只通过 HTTP JSON 接口读取数据，并在 `Ctrl+C` 时回收自己拉起的 Master 子进程。远端 NPU Now/Avg/Min/Max 会同时写入 JSONL 过程数据和最终 HTML 折线报告。
 
 从节点默认连接 `http://happy-infer-master:9108`，并自动探测本机 IP，因此可无参数启动：
 
@@ -118,7 +123,11 @@ python distributed_npu_agent.py
 | 无        | `--window`       | duration | `10s`                | 窗口命中率周期，支持 `500ms`、`10s`、`1m`、`1h`              |
 | 无        | `--refresh`      | duration | `5s`                 | 仪表盘刷新间隔；必须小于或等于窗口周期                             |
 | 无        | `--report-dir`   | path | `hit_rate_reports`       | `--watch` 过程数据与 Ctrl+C 汇总 HTML 的输出目录                 |
-| 无        | `--npu-load`     | flag | `False`                  | 使用 `npu-smi info` 采集每个 Engine 的 AI Core 计算负载          |
+| 无        | `--npu-load`     | flag | `False`                  | 在本机使用 `npu-smi info` 采集 Engine 的 AI Core 计算负载          |
+| 无        | `--npu-master`   | flag | `False`                  | 在 `--watch` 内拉起分布式 Master，并合并远端 NPU 负载               |
+| 无        | `--npu-master-listen` | str | `0.0.0.0`           | 分布式 Agent 上报监听地址                                           |
+| 无        | `--npu-master-port` | int | `9108`                  | 分布式 Agent 上报端口                                               |
+| 无        | `--npu-master-stale-after` | duration | `15s`       | 超时未上报时把 Agent 标记为 `STALE`                                 |
 | 无        | `--engine-npu-map` | str | 无                     | 显式指定 `Engine0=0,1`，可重复；指定后会自动启用 NPU 负载统计    |
 | 无        | `--npu-smi-bin`  | path | `npu-smi`                | `npu-smi` 可执行文件名或路径                                     |
 
@@ -142,7 +151,7 @@ Prompt 直方图只在指标带 `engine` 标签或端点仅包含一个 Engine �
 
 ### NPU AI Core 计算负载
 
-启用 `--npu-load` 后，仪表盘在每个 Engine 行增加 `NPU Cards` 和 `NPU Load Now/Avg/Min/Max`。这里读取的是 `npu-smi info` 的 `AICore(%)`，表示计算负载，不使用 Memory/HBM 显存占用字段：
+启用本机 `--npu-load` 或分布式 `--npu-master` 后，仪表盘在每个 Engine 行增加 `NPU Cards` 和 `NPU Load Now/Avg/Min/Max`。这里读取的是 `npu-smi info` 的 `AICore(%)`，表示计算负载，不使用 Memory/HBM 显存占用字段：
 
 - `Now`：本次刷新时该 Engine 所有 NPU 卡 `AICore(%)` 的算术平均值；
 - `Avg`：当前 `--window` 内所有成功采样值的平均值；
@@ -150,6 +159,8 @@ Prompt 直方图只在指标带 `engine` 标签或端点仅包含一个 Engine �
 - `TOTAL`：所有已映射且不重复的 NPU 卡按卡平均，避免多卡 Engine 权重失真。
 
 脚本会先从 `npu-smi info` 的进程表取得 PID，再从 `/proc/<PID>/environ` 的 `VLLM_DP_RANK` / `VLLM_DP_RANK_LOCAL` 自动关联 DP Engine。环境变量不可见或自动映射不完整时，可用 `--engine-npu-map Engine0=0,1` 显式配置。一张卡不能映射给多个 Engine；发现冲突时会报错，符合每张卡仅属于一个 Engine 的部署约束。
+
+分布式模式下，Master 从同一个 `--config` 识别 IP/Engine，对 Agent 上报的卡号排序并按该 IP 的 Engine 数量平均分配；Agent 缺失、超时或采集失败会显示在仪表盘告警中。
 
 `Ctrl+C` 汇总表和 HTML 报告中的 Avg/Min/Max 覆盖整个监控会话；HTML 还会增加各 Engine 的 NPU AI Core 负载折线。部分芯片或运行模式下 `npu-smi` 可能无法提供有效 AICore 数据，此时仪表盘保留命中率统计并显示采集告警。
 

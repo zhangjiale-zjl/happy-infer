@@ -1,3 +1,6 @@
+import os
+import socket
+import tempfile
 import unittest
 from collections import deque
 from datetime import datetime, timezone
@@ -5,6 +8,7 @@ from datetime import datetime, timezone
 from collect_e2e_hit_rate.collect_e2e_hit_rate import (
     MetricsSnapshot,
     build_dashboard_rows,
+    build_distributed_npu_engine_aliases,
     build_report_sample,
     counter_delta,
     parse_duration,
@@ -13,12 +17,16 @@ from collect_e2e_hit_rate.collect_e2e_hit_rate import (
     parse_npu_smi_info,
     parse_prompt_token_stats,
     parse_request_counts,
+    merge_distributed_npu_snapshot,
     render_dashboard,
     render_html_report,
     render_session_summary,
     select_npu_load_window,
     select_window_baseline,
     summarize_npu_load_history,
+    fetch_distributed_npu_snapshot,
+    start_distributed_npu_master_process,
+    stop_distributed_npu_master_process,
 )
 
 
@@ -261,6 +269,130 @@ class TestDashboard(unittest.TestCase):
         self.assertIn("NPU AI Core compute load", report)
         self.assertIn("NPU Load Avg/Min/Max", report)
         self.assertIn("50.0% / 20.0% / 80.0%", report)
+class TestDistributedNpuDashboard(unittest.TestCase):
+    @staticmethod
+    def metrics_snapshot():
+        engines = [
+            "10.0.0.11:8000/Engine0",
+            "10.0.0.12:8001/Engine0",
+        ]
+        return MetricsSnapshot(
+            prefix={
+                engine: {"queries": 100, "hits": 40}
+                for engine in engines
+            },
+            external={
+                engine: {"queries": 60, "hits": 30}
+                for engine in engines
+            },
+            requests={engine: 5 for engine in engines},
+            total_requests=10,
+        )
+
+    @staticmethod
+    def distributed_snapshot():
+        return {
+            "rows": [
+                {
+                    "node_ip": "10.0.0.11",
+                    "engine": "Engine0",
+                    "npu_cards": ["0", "1"],
+                    "now": 30.0,
+                    "avg": 25.0,
+                    "min": 10.0,
+                    "max": 40.0,
+                },
+                {
+                    "node_ip": "10.0.0.12",
+                    "engine": "Engine0",
+                    "npu_cards": ["0", "1"],
+                    "now": 70.0,
+                    "avg": 65.0,
+                    "min": 50.0,
+                    "max": 80.0,
+                },
+            ],
+            "nodes": [
+                {"node_ip": "10.0.0.11", "state": "ok", "error": ""},
+                {"node_ip": "10.0.0.12", "state": "ok", "error": ""},
+            ],
+            "total": {
+                "now": 50.0,
+                "avg": 45.0,
+                "min": 30.0,
+                "max": 60.0,
+            },
+        }
+
+    def test_collect_starts_and_stops_independent_master_process(self):
+        with socket.socket() as port_socket:
+            port_socket.bind(("127.0.0.1", 0))
+            port = port_socket.getsockname()[1]
+        with tempfile.TemporaryDirectory(dir=os.getcwd()) as directory:
+            config_file = os.path.join(directory, "start_proxy.sh")
+            with open(config_file, "w", encoding="utf-8") as file:
+                file.write(
+                    "python load_balance_proxy_server_example.py "
+                    "--prefiller-hosts 127.0.0.1 "
+                    "--prefiller-ports 8000"
+                )
+            process = None
+            try:
+                process, api_base = start_distributed_npu_master_process(
+                    config_file,
+                    refresh_seconds=5.0,
+                    listen="127.0.0.1",
+                    port=port,
+                )
+                self.assertIsNone(process.poll())
+                snapshot = fetch_distributed_npu_snapshot(api_base, 10.0)
+                self.assertEqual(snapshot["expected_nodes"], 1)
+                self.assertEqual(snapshot["cluster_state"], "partial")
+            finally:
+                stop_distributed_npu_master_process(process)
+            self.assertIsNotNone(process.poll())
+    def test_engine_aliases_follow_proxy_endpoint_order(self):
+        aliases = build_distributed_npu_engine_aliases([
+            ("10.0.0.11", 8000),
+            ("10.0.0.11", 8001),
+        ])
+        self.assertEqual(
+            aliases[("10.0.0.11", "Engine0:8000")],
+            "10.0.0.11:8000/Engine0",
+        )
+        self.assertEqual(
+            aliases[("10.0.0.11", "Engine1:8001")],
+            "10.0.0.11:8001/Engine0",
+        )
+
+    def test_distributed_loads_merge_into_dashboard_and_report_fields(self):
+        current = self.metrics_snapshot()
+        warning = merge_distributed_npu_snapshot(
+            current,
+            self.distributed_snapshot(),
+            [("10.0.0.11", 8000), ("10.0.0.12", 8001)],
+        )
+        self.assertIsNone(warning)
+        self.assertTrue(current.npu_load_enabled)
+        self.assertEqual(
+            current.npu_loads["10.0.0.11:8000/Engine0"],
+            30.0,
+        )
+        self.assertEqual(current.npu_loads["TOTAL"], 50.0)
+        self.assertEqual(current.npu_cards["TOTAL"], ("4 cards",))
+        rows = build_dashboard_rows(current, current)
+        first = rows[0]
+        self.assertEqual(first["npu_load_now"], 30.0)
+        self.assertEqual(first["npu_load_max"], 40.0)
+        report = build_report_sample(
+            current,
+            current,
+            datetime(2026, 7, 31, 10, 0, tzinfo=timezone.utc),
+            5.0,
+            5.0,
+        )
+        self.assertEqual(report["rows"][0]["npu_load_now"], 30.0)
+
 class TestNpuComputeLoad(unittest.TestCase):
     def test_parse_basic_npu_smi_aicore_and_process_rows(self):
         output = """
@@ -314,6 +446,13 @@ class TestNpuComputeLoad(unittest.TestCase):
         self.assertIn("NPU Load Now/Avg/Min/Max", output)
         self.assertIn("60.0% / 50.0% / 30.0% / 80.0%", output)
         self.assertIn("0,1", output)
+        header = next(
+            line for line in output.splitlines() if line.startswith("| Engine")
+        )
+        self.assertGreater(
+            header.index("NPU Load Now/Avg/Min/Max"),
+            header.index("E2E Hit T/W"),
+        )
 
 class TestDuration(unittest.TestCase):
     def test_duration_units(self):

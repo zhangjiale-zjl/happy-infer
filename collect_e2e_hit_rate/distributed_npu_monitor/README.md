@@ -1,6 +1,6 @@
 # Distributed NPU Monitor
 
-这是一个与现有 `collect_e2e_hit_rate.py` 完全独立的轻量分布式 NPU 监控组件，不改变原有命中率采集功能。
+这是一个轻量分布式 NPU 采集组件。推荐由 `collect_e2e_hit_rate.py --npu-master` 以独立子进程拉起 `distributed_npu_server.py`，将远端 NPU 负载、命中率终端表、过程数据和 HTML 折线报告放在一起；独立 Master 脚本仍保留用于调试。
 
 - 主节点从已有 Proxy `--config` 中解析 `--prefiller-hosts/--prefiller-ports`，得到每个 IP 上的 Engine 及其顺序；
 - 每个计算节点的 Agent 每 5 秒执行一次本机 `npu-smi info`，仅上报逐卡 `AICore(%)` 计算负载；
@@ -10,13 +10,16 @@
 
 ## 最小启动示例
 
-主节点：
+主节点统一启动命中率仪表盘和分布式 NPU Master：
 
 ```bash
-python collect_e2e_hit_rate/distributed_npu_server.py \
+python collect_e2e_hit_rate/collect_e2e_hit_rate.py \
   --config ./start_proxy.sh \
-  --watch
+  --watch \
+  --npu-master
 ```
+
+Master 与 collect 保持为两个独立文件和进程，默认监听 `0.0.0.0:9108`；collect 仅通过 HTTP JSON API 读取它的快照。终端中每个命中率 Engine 行直接显示远端 NPU Cards 和 AICore Now/Avg/Min/Max；每次刷新也写入 JSONL，`Ctrl+C` 后生成包含 NPU 折线的 HTML 报告。
 
 8 个计算节点各自无参数启动 Agent：
 
@@ -41,6 +44,15 @@ python collect_e2e_hit_rate/distributed_npu_agent.py
 
 命令行 `--server` 和 `--node-ip` 仍保留，用于临时覆盖自动配置。
 
+## 独立 Master 调试
+
+如需只查看分布式 NPU 状态，可单独启动原有界面：
+
+```bash
+python collect_e2e_hit_rate/distributed_npu_server.py \
+  --config ./start_proxy.sh \
+  --watch
+```
 ## 自动映射规则
 
 Proxy 配置已经提供 Engine endpoint，例如：
@@ -85,6 +97,9 @@ Updated: 2026-07-30 20:45:00  Window: 10s  Refresh: 5s  Nodes: 8/8
 
 | 进程 | 参数 | 默认值 | 说明 |
 |---|---|---:|---|
+| collect | `--npu-master` | 关闭 | 在命中率 `--watch` 内拉起 Master 并合并远端 NPU 数据 |
+| collect | `--npu-master-listen` | `0.0.0.0` | Agent 上报监听地址 |
+| collect | `--npu-master-port` | `9108` | Agent 上报端口 |
 | Collector | `--config` | 无 | 现有 Proxy 启动命令或 JSON 配置 |
 | Collector | `--watch` | 关闭 | 启用终端实时刷新 |
 | Collector | `--window` | `10s` | Avg/Min/Max 统计窗口 |
