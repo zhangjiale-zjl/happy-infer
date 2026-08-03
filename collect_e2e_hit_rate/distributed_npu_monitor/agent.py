@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lightweight node Agent that pushes AICore load to the master Collector."""
+"""Lightweight node Agent that pushes local metrics and AICore load to Master."""
 
 import argparse
 import json
@@ -10,8 +10,26 @@ import subprocess
 import sys
 import time
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 from urllib.request import Request, urlopen
+
+try:
+    from collect_e2e_hit_rate.collect_e2e_hit_rate import (
+        MetricsFetchError,
+        engine_sort_key,
+        fetch_metrics,
+        parse_metrics,
+        parse_prompt_token_stats,
+        parse_request_counts,
+    )
+except ImportError:
+    from collect_e2e_hit_rate import (
+        MetricsFetchError,
+        fetch_metrics,
+        parse_metrics,
+        parse_prompt_token_stats,
+        parse_request_counts,
+    )
 
 from .common import (
     SCHEMA_VERSION,
@@ -62,6 +80,72 @@ def collect_npu_loads(npu_smi_bin="npu-smi", timeout=5.0):
     return loads
 
 
+def parse_endpoint_metrics(text):
+    """Aggregate one local Engine endpoint into transport-safe counters."""
+    prefix, external = parse_metrics(text)
+    if not prefix:
+        raise MetricsFetchError("prefix cache metrics not found in local endpoint")
+    engines = set(prefix) | set(external)
+    requests_by_engine, total_requests = parse_request_counts(text, engines)
+    prompt_by_engine, prompt_tokens, prompt_count = parse_prompt_token_stats(
+        text, engines
+    )
+
+    def aggregate(values):
+        if not values:
+            return None
+        return {
+            "queries": sum(item.get("queries", 0) for item in values.values()),
+            "hits": sum(item.get("hits", 0) for item in values.values()),
+        }
+
+    metric_engines = {}
+    for engine in sorted(engines, key=engine_sort_key):
+        engine_id = (
+            str(engine)
+            if str(engine).lower().startswith("engine")
+            else f"Engine{engine}"
+        )
+        if engine_id in metric_engines:
+            raise MetricsFetchError(
+                f"duplicate normalized metrics Engine ID {engine_id!r}"
+            )
+        engine_prompt = prompt_by_engine.get(engine)
+        metric_engines[engine_id] = {
+            "prefix": dict(prefix.get(engine) or {"queries": 0, "hits": 0}),
+            "external": (
+                None if engine not in external else dict(external[engine])
+            ),
+            "requests": requests_by_engine.get(engine),
+            "prompt": None if engine_prompt is None else dict(engine_prompt),
+        }
+
+    return {
+        "metric_engines": metric_engines,
+        "prefix": aggregate(prefix) or {"queries": 0, "hits": 0},
+        "external": aggregate(external),
+        "requests": total_requests,
+        "prompt": (
+            None
+            if prompt_tokens is None and prompt_count is None
+            else {"tokens": prompt_tokens, "count": prompt_count}
+        ),
+    }
+
+
+def collect_local_metrics(targets, host_override=None):
+    metrics = {}
+    errors = []
+    for target in targets or []:
+        port = int(target["port"])
+        host = host_override or target.get("host") or "127.0.0.1"
+        try:
+            metrics[str(port)] = parse_endpoint_metrics(fetch_metrics(host, port))
+        except (MetricsFetchError, OSError, ValueError) as exc:
+            errors.append(f"{host}:{port}={exc}")
+    return metrics, errors
+
+
 def build_mapping(items):
     mapping = {}
     card_owner = {}
@@ -107,7 +191,15 @@ def detect_node_ip(server):
             last_error = exc
     raise ValueError(f"cannot detect node IP for Collector route: {last_error}")
 
-def make_sample(node_ip, sequence, mapping, loads=None, error=None):
+def make_sample(
+    node_ip,
+    sequence,
+    mapping,
+    loads=None,
+    error=None,
+    metrics=None,
+    metrics_error=None,
+):
     status = "error" if error else "ok"
     effective_mapping = mapping
     if status == "ok" and not effective_mapping:
@@ -120,8 +212,32 @@ def make_sample(node_ip, sequence, mapping, loads=None, error=None):
         "status": status,
         "npu_loads": loads or {},
         "engine_npu_map": effective_mapping,
+        "metrics": metrics or {},
+        "metrics_error": str(metrics_error or ""),
         "error": str(error or ""),
     }
+
+
+def fetch_agent_config(server, node_ip, token=None, timeout=5.0):
+    url = server.rstrip("/") + "/api/v1/agent-config?" + urlencode({"node_ip": node_ip})
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": "happy-infer-node-agent/1",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    request = Request(url, headers=headers, method="GET")
+    try:
+        with urlopen(request, timeout=timeout) as response:
+            return json.loads(response.read().decode("utf-8", "replace"))
+    except HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace").strip()
+        raise RuntimeError(f"Collector returned HTTP {exc.code}: {detail}") from exc
+    except (URLError, TimeoutError, OSError) as exc:
+        reason = getattr(exc, "reason", exc)
+        raise RuntimeError(f"cannot reach Collector: {reason}") from exc
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Collector returned invalid agent config: {exc}") from exc
 
 
 def post_sample(server, sample, token=None, timeout=5.0):
@@ -141,8 +257,9 @@ def post_sample(server, sample, token=None, timeout=5.0):
     except HTTPError as exc:
         detail = exc.read().decode("utf-8", "replace").strip()
         raise RuntimeError(f"Collector returned HTTP {exc.code}: {detail}") from exc
-    except URLError as exc:
-        raise RuntimeError(f"cannot reach Collector: {exc.reason}") from exc
+    except (URLError, TimeoutError, OSError) as exc:
+        reason = getattr(exc, "reason", exc)
+        raise RuntimeError(f"cannot reach Collector: {reason}") from exc
     if payload:
         try:
             return json.loads(payload)
@@ -158,7 +275,7 @@ def log(message):
 
 def build_parser():
     parser = argparse.ArgumentParser(
-        description="Push local Ascend AI Core load to a master Collector"
+        description="Push local metrics and Ascend AI Core load to a master Collector"
     )
     parser.add_argument(
         "--server",
@@ -202,6 +319,11 @@ def build_parser():
     )
     parser.add_argument("--npu-smi-bin", default="npu-smi")
     parser.add_argument(
+        "--metrics-host",
+        default=os.environ.get("HAPPY_INFER_METRICS_HOST"),
+        help="override the local metrics host; default uses the node IP from Master config",
+    )
+    parser.add_argument(
         "--token",
         default=None,
         help="shared token; prefer HAPPY_INFER_NPU_TOKEN environment variable",
@@ -220,6 +342,20 @@ def run(args):
     )
     if not args.node_ip:
         log(f"auto-detected node IP {node_ip} via Collector route")
+
+    targets = []
+    try:
+        config = fetch_agent_config(
+            args.server,
+            node_ip,
+            token=token,
+            timeout=args.request_timeout,
+        )
+        targets = config.get("metrics_targets", [])
+        log(f"assigned {len(targets)} local metrics endpoint(s)")
+    except RuntimeError as exc:
+        log(f"cannot load metrics targets yet: {exc}")
+
     sequence = 0
     if not args.once:
         jitter = args.interval if args.jitter is None else args.jitter
@@ -230,24 +366,52 @@ def run(args):
         started = time.monotonic()
         try:
             loads = collect_npu_loads(args.npu_smi_bin, args.npu_smi_timeout)
-            sample = make_sample(node_ip, sequence, mapping, loads=loads)
-            collection_error = None
+            npu_error = None
         except RuntimeError as exc:
-            collection_error = str(exc)
-            sample = make_sample(node_ip, sequence, mapping, error=collection_error)
+            loads = {}
+            npu_error = str(exc)
+
+        metrics, metrics_errors = collect_local_metrics(
+            targets,
+            host_override=args.metrics_host,
+        )
+        if not targets:
+            metrics_errors.append("no metrics endpoints assigned by Collector")
+        metrics_error = " | ".join(metrics_errors)
+        sample = make_sample(
+            node_ip,
+            sequence,
+            mapping,
+            loads=loads,
+            error=npu_error,
+            metrics=metrics,
+            metrics_error=metrics_error,
+        )
 
         try:
-            post_sample(args.server, sample, token=token, timeout=args.request_timeout)
-            if collection_error:
-                log(f"pushed collection error: {collection_error}")
+            response = post_sample(
+                args.server,
+                sample,
+                token=token,
+                timeout=args.request_timeout,
+            )
+            targets = response.get("metrics_targets", targets)
+            details = []
+            if npu_error:
+                details.append(f"NPU error: {npu_error}")
             else:
-                card_text = ", ".join(
-                    f"NPU{card}={load:.1f}%"
-                    for card, load in sorted(
-                        loads.items(), key=lambda item: int(item[0])
+                details.append(
+                    ", ".join(
+                        f"NPU{card}={load:.1f}%"
+                        for card, load in sorted(
+                            loads.items(), key=lambda item: int(item[0])
+                        )
                     )
                 )
-                log(f"sample {sequence} accepted: {card_text}")
+            details.append(f"metrics={len(metrics)}/{len(targets)}")
+            if metrics_error:
+                details.append(f"metrics error: {metrics_error}")
+            log(f"sample {sequence} accepted: " + " | ".join(details))
         except RuntimeError as exc:
             log(str(exc))
             if args.once:
@@ -255,7 +419,7 @@ def run(args):
 
         sequence += 1
         if args.once:
-            return 0 if collection_error is None else 2
+            return 0 if npu_error is None and not metrics_errors else 2
         remaining = args.interval - (time.monotonic() - started)
         if remaining > 0:
             time.sleep(remaining)

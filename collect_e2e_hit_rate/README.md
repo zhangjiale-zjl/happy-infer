@@ -64,9 +64,9 @@ python collect_e2e_hit_rate.py --watch --report-dir .\reports
 python collect_e2e_hit_rate.py --watch --npu-load --engine-npu-map Engine0=0,1 --engine-npu-map Engine1=2,3
 ```
 
-### 8 机分布式 NPU 负载监控
+### 8 机分布式 metrics 与 NPU 负载监控
 
-主节点由 `collect_e2e_hit_rate.py` 以独立子进程拉起 `distributed_npu_server.py`，并把远端 `AICore(%)` 合并进同一张命中率仪表盘：
+主节点由 `collect_e2e_hit_rate.py` 以独立子进程拉起 `distributed_npu_server.py`。各计算节点 Agent 同时采集本机 Engine `/metrics`、其中的 Engine ID 与 `AICore(%)`，Master 只接收并提供快照，collect 从该快照生成同一张命中率/NPU 仪表盘：
 
 ```bash
 python collect_e2e_hit_rate.py \
@@ -75,7 +75,7 @@ python collect_e2e_hit_rate.py \
   --npu-master
 ```
 
-Master 默认监听 `0.0.0.0:9108`，与 collect 保持为两个独立脚本/进程；collect 只通过 HTTP JSON 接口读取数据，并在 `Ctrl+C` 时回收自己拉起的 Master 子进程。远端 NPU Now/Avg/Min/Max 会同时写入 JSONL 过程数据和最终 HTML 折线报告。
+Master 默认监听 `0.0.0.0:9108`，与 collect 保持为两个独立脚本/进程；collect 只通过 HTTP JSON 接口读取 metrics 和 NPU 数据，不再由主节点直接轮询远端 Engine，并在 `Ctrl+C` 时回收自己拉起的 Master 子进程。命中率与远端 NPU Now/Avg/Min/Max 会同时写入 JSONL 过程数据和最终 HTML 折线报告。
 
 从节点默认连接 `http://happy-infer-master:9108`，并自动探测本机 IP，因此可无参数启动：
 
@@ -83,7 +83,7 @@ Master 默认监听 `0.0.0.0:9108`，与 collect 保持为两个独立脚本/进
 python distributed_npu_agent.py
 ```
 
-需要先通过 DNS 或 `/etc/hosts` 将 `happy-infer-master` 解析到主节点 IP；也可以设置 `HAPPY_INFER_NPU_SERVER` 或显式传入 `--server` 覆盖默认地址。完整部署、自动分卡规则和终端效果参见 [`distributed_npu_monitor/README.md`](distributed_npu_monitor/README.md)。
+需要先通过 DNS 或 `/etc/hosts` 将 `happy-infer-master` 解析到主节点 IP；也可以设置 `HAPPY_INFER_NPU_SERVER` 或显式传入 `--server` 覆盖默认地址。Agent 会从 Master 获取该 IP 在 Proxy `--config` 中对应的端口，因此无需手动指定 Engine 或 metrics 端口。完整部署、自动分卡规则和终端效果参见 [`distributed_npu_monitor/README.md`](distributed_npu_monitor/README.md)。
 ### JSON 端点配置
 
 单端点配置：
@@ -124,7 +124,7 @@ python distributed_npu_agent.py
 | 无        | `--refresh`      | duration | `5s`                 | 仪表盘刷新间隔；必须小于或等于窗口周期                             |
 | 无        | `--report-dir`   | path | `hit_rate_reports`       | `--watch` 过程数据与 Ctrl+C 汇总 HTML 的输出目录                 |
 | 无        | `--npu-load`     | flag | `False`                  | 在本机使用 `npu-smi info` 采集 Engine 的 AI Core 计算负载          |
-| 无        | `--npu-master`   | flag | `False`                  | 在 `--watch` 内拉起分布式 Master，并合并远端 NPU 负载               |
+| 无        | `--npu-master`   | flag | `False`                  | 在 `--watch` 内拉起分布式 Master；metrics 与 NPU 均由节点 Agent 上报 |
 | 无        | `--npu-master-listen` | str | `0.0.0.0`           | 分布式 Agent 上报监听地址                                           |
 | 无        | `--npu-master-port` | int | `9108`                  | 分布式 Agent 上报端口                                               |
 | 无        | `--npu-master-stale-after` | duration | `15s`       | 超时未上报时把 Agent 标记为 `STALE`                                 |
@@ -162,7 +162,7 @@ Prompt 直方图只在指标带 `engine` 标签或端点仅包含一个 Engine �
 
 脚本会先从 `npu-smi info` 的进程表取得 PID，再从 `/proc/<PID>/environ` 的 `VLLM_DP_RANK` / `VLLM_DP_RANK_LOCAL` 自动关联 DP Engine。环境变量不可见或自动映射不完整时，可用 `--engine-npu-map Engine0=0,1` 显式配置。一张卡不能映射给多个 Engine；发现冲突时会报错，符合每张卡仅属于一个 Engine 的部署约束。
 
-分布式模式下，Master 从同一个 `--config` 识别 IP/Engine，对 Agent 上报的卡号排序并按该 IP 的 Engine 数量平均分配；Agent 缺失、超时或采集失败会显示在仪表盘告警中。
+分布式模式下，Master 从同一个 `--config` 识别 IP/Engine 并把该节点的 metrics 端口下发给 Agent；Agent 在本节点采集这些 `/metrics`，同时上报 NPU 数据。Master 对卡号排序并按该 IP 的 Engine 数量平均分配；Agent 缺失、超时或任一采集失败会显示在仪表盘告警中。
 
 `Ctrl+C` 汇总表和 HTML 报告中的 Avg/Min/Max 覆盖整个监控会话；HTML 还会增加各 Engine 的 NPU AI Core 负载折线。部分芯片或运行模式下 `npu-smi` 可能无法提供有效 AICore 数据，此时仪表盘保留命中率统计并显示采集告警。
 

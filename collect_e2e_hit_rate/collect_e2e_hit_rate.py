@@ -869,6 +869,68 @@ def build_distributed_npu_engine_aliases(endpoints):
     return aliases
 
 
+def build_distributed_metrics_snapshot(distributed, endpoints):
+    """Build cumulative metrics solely from the latest Agent samples."""
+    aliases = build_distributed_npu_engine_aliases(endpoints)
+    prefix = {
+        target: {"queries": 0, "hits": 0}
+        for target in aliases.values()
+    }
+    external = {}
+    requests = {}
+    prompt = {}
+    received_targets = set()
+
+    for row in distributed.get("rows", []):
+        target = aliases.get((row["node_ip"], row["engine"]))
+        metrics = row.get("metrics")
+        if target is None or metrics is None:
+            continue
+        received_targets.add(target)
+        prefix[target] = dict(metrics.get("prefix") or {"queries": 0, "hits": 0})
+        if metrics.get("external") is not None:
+            external[target] = dict(metrics["external"])
+        if metrics.get("requests") is not None:
+            requests[target] = metrics["requests"]
+        if metrics.get("prompt") is not None:
+            prompt[target] = dict(metrics["prompt"])
+
+    expected_targets = set(aliases.values())
+    missing_targets = sorted(expected_targets - received_targets)
+    if missing_targets:
+        raise MetricsFetchError(
+            "distributed Agent metrics incomplete: missing "
+            + ",".join(missing_targets)
+        )
+
+    def aggregate_optional(values, field):
+        if received_targets != expected_targets:
+            return None
+        results = [values.get(target) for target in expected_targets]
+        if any(
+            value is None or value.get(field) is None
+            for value in results
+        ):
+            return None
+        return sum(value[field] for value in results)
+
+    total_requests = None
+    if received_targets == expected_targets and all(
+        target in requests for target in expected_targets
+    ):
+        total_requests = sum(requests[target] for target in expected_targets)
+
+    return MetricsSnapshot(
+        prefix=prefix,
+        external=external,
+        requests=requests,
+        total_requests=total_requests,
+        prompt=prompt,
+        total_prompt_tokens=aggregate_optional(prompt, "tokens"),
+        total_prompt_count=aggregate_optional(prompt, "count"),
+    )
+
+
 def merge_distributed_npu_snapshot(current, distributed, endpoints):
     """Merge a distributed Master snapshot into the collect dashboard snapshot."""
     aliases = build_distributed_npu_engine_aliases(endpoints)
@@ -924,9 +986,21 @@ def merge_distributed_npu_snapshot(current, distributed, endpoints):
         for node in distributed["nodes"]
         if node["state"] != "ok"
     ]
+    warnings.extend(
+        f"{node['node_ip']} metrics: {node['metrics_error']}"
+        for node in distributed["nodes"]
+        if node.get("metrics_error")
+    )
+    missing_metrics = [
+        f"{row['node_ip']}/{row['engine']}"
+        for row in distributed["rows"]
+        if row.get("metrics") is None
+    ]
+    if missing_metrics:
+        warnings.append("metrics missing: " + ",".join(missing_metrics))
     if unmatched:
         warnings.append("unmatched Engine: " + ",".join(unmatched))
-    return "distributed NPU: " + " | ".join(warnings) if warnings else None
+    return "distributed Agent: " + " | ".join(warnings) if warnings else None
 
 def collect_metrics_snapshot(endpoints, quiet=False):
     """Fetch and combine cache and request counters from all endpoints."""
@@ -2242,23 +2316,25 @@ def run_watch(
             error = None
             npu_error = None
             try:
-                snapshot = collect_metrics_snapshot(endpoints, quiet=True)
+                if npu_master:
+                    last_master_snapshot = fetch_distributed_npu_snapshot(
+                        master_api,
+                        window_seconds,
+                    )
+                    snapshot = build_distributed_metrics_snapshot(
+                        last_master_snapshot,
+                        endpoints,
+                    )
+                    npu_error = merge_distributed_npu_snapshot(
+                        snapshot,
+                        last_master_snapshot,
+                        endpoints,
+                    )
+                else:
+                    snapshot = collect_metrics_snapshot(endpoints, quiet=True)
                 sampled_at = time.monotonic()
                 snapshot.npu_load_enabled = npu_load or npu_master
-                if npu_master:
-                    try:
-                        last_master_snapshot = fetch_distributed_npu_snapshot(
-                            master_api,
-                            window_seconds,
-                        )
-                        npu_error = merge_distributed_npu_snapshot(
-                            snapshot,
-                            last_master_snapshot,
-                            endpoints,
-                        )
-                    except MetricsFetchError as exc:
-                        npu_error = str(exc)
-                elif npu_load:
+                if npu_load:
                     if engine_npu_map:
                         snapshot.npu_cards = dict(engine_npu_map)
                         mapped_cards = sorted(
@@ -2326,7 +2402,7 @@ def run_watch(
             master_status = None
             if last_master_snapshot is not None:
                 master_status = (
-                    f"NPU Master: {master_api}  "
+                    f"Distributed Master: {master_api}  "
                     f"Nodes: {last_master_snapshot['active_nodes']}/"
                     f"{last_master_snapshot['expected_nodes']}  "
                     f"State: {last_master_snapshot['cluster_state'].upper()}"

@@ -7,10 +7,13 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+from collect_e2e_hit_rate.collect_e2e_hit_rate import MetricsFetchError
 from collect_e2e_hit_rate.distributed_npu_monitor.agent import (
     build_mapping,
     build_parser as build_agent_parser,
+    collect_local_metrics,
     detect_node_ip,
+    parse_endpoint_metrics,
 )
 from collect_e2e_hit_rate.distributed_npu_monitor.common import (
     ProtocolError,
@@ -50,6 +53,67 @@ class TestAgentDefaults(unittest.TestCase):
             detect_node_ip("http://127.0.0.1:9108"),
             "127.0.0.1",
         )
+
+class TestAgentMetrics(unittest.TestCase):
+    METRICS = """
+vllm:prefix_cache_queries{engine="0"} 100
+vllm:prefix_cache_hits{engine="0"} 40
+vllm:external_prefix_cache_queries_total{engine="0"} 60
+vllm:external_prefix_cache_hits_total{engine="0"} 30
+vllm:request_success_total{finished_reason="stop"} 5
+vllm:request_prompt_tokens_sum 5000
+vllm:request_prompt_tokens_count 5
+"""
+
+    def test_rejects_endpoint_without_prefix_cache_metrics(self):
+        with self.assertRaisesRegex(MetricsFetchError, "prefix cache metrics not found"):
+            parse_endpoint_metrics("vllm:request_success_total 5")
+
+    def test_parses_local_endpoint_counters(self):
+        self.assertEqual(
+            parse_endpoint_metrics(self.METRICS),
+            {
+                "metric_engines": {
+                    "Engine0": {
+                        "prefix": {"queries": 100, "hits": 40},
+                        "external": {"queries": 60, "hits": 30},
+                        "requests": 5,
+                        "prompt": {"tokens": 5000, "count": 5},
+                    }
+                },
+                "prefix": {"queries": 100, "hits": 40},
+                "external": {"queries": 60, "hits": 30},
+                "requests": 5,
+                "prompt": {"tokens": 5000, "count": 5},
+            },
+        )
+
+    def test_reports_all_metrics_engine_ids(self):
+        metrics = '''
+vllm:prefix_cache_queries{engine="0"} 100
+vllm:prefix_cache_hits{engine="0"} 40
+vllm:prefix_cache_queries{engine="1"} 200
+vllm:prefix_cache_hits{engine="1"} 80
+'''
+        parsed = parse_endpoint_metrics(metrics)
+        self.assertEqual(list(parsed["metric_engines"]), ["Engine0", "Engine1"])
+        self.assertEqual(
+            parsed["metric_engines"]["Engine1"]["prefix"],
+            {"queries": 200, "hits": 80},
+        )
+
+    @patch(
+        "collect_e2e_hit_rate.distributed_npu_monitor.agent.fetch_metrics"
+    )
+    def test_collects_only_assigned_local_ports(self, fetch):
+        fetch.return_value = self.METRICS
+        metrics, errors = collect_local_metrics(
+            [{"host": "10.0.0.11", "port": 8000, "engine": "Engine0"}]
+        )
+        fetch.assert_called_once_with("10.0.0.11", 8000)
+        self.assertEqual(errors, [])
+        self.assertEqual(metrics["8000"]["prompt"]["count"], 5)
+
 
 class TestNpuProtocol(unittest.TestCase):
     def test_parses_aicore_instead_of_hbm(self):
@@ -99,6 +163,33 @@ class TestNpuProtocol(unittest.TestCase):
         payload["engine_npu_map"] = {}
         normalized = normalize_sample(payload)
         self.assertEqual(normalized["engine_npu_map"], {"Engine0": ["0", "1"]})
+
+    def test_normalizes_optional_metrics_payload(self):
+        payload = sample("10.0.0.11", 20.0)
+        payload["metrics"] = {
+            "8000": {
+                "metric_engines": {
+                    "Engine0": {
+                        "prefix": {"queries": 100, "hits": 40},
+                        "external": {"queries": 60, "hits": 30},
+                        "requests": 5,
+                        "prompt": {"tokens": 5000, "count": 5},
+                    }
+                },
+                "prefix": {"queries": 100, "hits": 40},
+                "external": {"queries": 60, "hits": 30},
+                "requests": 5,
+                "prompt": {"tokens": 5000, "count": 5},
+            }
+        }
+        normalized = normalize_sample(payload)
+        self.assertEqual(normalized["metrics"]["8000"]["prompt"]["count"], 5)
+
+    def test_rejects_incomplete_prefix_counter_pair(self):
+        payload = sample("10.0.0.11", 20.0)
+        payload["metrics"] = {"8000": {"prefix": {"queries": 100}}}
+        with self.assertRaisesRegex(ProtocolError, "must include queries and hits"):
+            normalize_sample(payload)
 
     def test_same_card_cannot_be_shared_on_one_ip(self):
         payload = sample("10.0.0.11", 20.0)
@@ -218,7 +309,10 @@ class TestProxyEngineLayout(unittest.TestCase):
 
 class TestCollectorHttp(unittest.TestCase):
     def setUp(self):
-        self.store = ClusterStore(expected_ips=["10.0.0.11"])
+        self.store = ClusterStore(
+            expected_ips=["10.0.0.11"],
+            engine_layout=build_engine_layout([("10.0.0.11", 8000)]),
+        )
         self.server = create_server("127.0.0.1", 0, self.store, token="secret")
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -230,7 +324,24 @@ class TestCollectorHttp(unittest.TestCase):
         self.thread.join(timeout=2.0)
 
     def test_post_snapshot_dashboard_and_watch_output(self):
-        body = json.dumps(sample("10.0.0.11", 55.0)).encode("utf-8")
+        payload = sample("10.0.0.11", 55.0)
+        payload["metrics"] = {
+            "8000": {
+                "metric_engines": {
+                    "Engine0": {
+                        "prefix": {"queries": 100, "hits": 40},
+                        "external": {"queries": 60, "hits": 30},
+                        "requests": 5,
+                        "prompt": {"tokens": 5000, "count": 5},
+                    }
+                },
+                "prefix": {"queries": 100, "hits": 40},
+                "external": {"queries": 60, "hits": 30},
+                "requests": 5,
+                "prompt": {"tokens": 5000, "count": 5},
+            }
+        }
+        body = json.dumps(payload).encode("utf-8")
         request = Request(
             self.base_url + "/api/v1/samples",
             data=body,
@@ -242,11 +353,23 @@ class TestCollectorHttp(unittest.TestCase):
         )
         with urlopen(request, timeout=2.0) as response:
             self.assertEqual(response.status, 202)
+            accepted = json.load(response)
+        self.assertEqual(
+            accepted["metrics_targets"],
+            [{"engine": "Engine0", "host": "10.0.0.11", "port": 8000}],
+        )
 
         with urlopen(self.base_url + "/api/v1/snapshot?window=10s", timeout=2.0) as response:
             snapshot = json.load(response)
         self.assertEqual(snapshot["rows"][0]["engine_key"], "10.0.0.11/Engine0")
         self.assertAlmostEqual(snapshot["rows"][0]["now"], 55.0)
+        self.assertEqual(snapshot["rows"][0]["metrics"]["prefix"]["hits"], 40)
+        self.assertEqual(
+            snapshot["rows"][0]["metrics"]["metric_engines"]["Engine0"]["prefix"]["hits"],
+            40,
+        )
+        self.assertEqual(snapshot["rows"][0]["metric_engine_ids"], ["Engine0"])
+        self.assertEqual(snapshot["rows"][0]["metrics"]["prompt"]["tokens"], 5000)
         terminal = render_terminal(snapshot, "0.0.0.0", 9108, 5.0)
         self.assertIn("10.0.0.11", terminal)
         self.assertIn("55.0% / 55.0% / 55.0% / 55.0%", terminal)
@@ -257,6 +380,18 @@ class TestCollectorHttp(unittest.TestCase):
             page = response.read().decode("utf-8")
         self.assertIn("Distributed NPU Monitor", page)
         self.assertIn("Now / Avg / Min / Max", page)
+
+    def test_agent_config_returns_only_the_node_local_metrics_ports(self):
+        request = Request(
+            self.base_url + "/api/v1/agent-config?node_ip=10.0.0.11",
+            headers={"Authorization": "Bearer secret"},
+        )
+        with urlopen(request, timeout=2.0) as response:
+            config = json.load(response)
+        self.assertEqual(
+            config["metrics_targets"],
+            [{"engine": "Engine0", "host": "10.0.0.11", "port": 8000}],
+        )
 
     def test_rejects_missing_token(self):
         request = Request(

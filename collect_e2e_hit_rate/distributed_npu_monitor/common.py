@@ -206,6 +206,105 @@ def _normalize_mapping(value, loads, status):
     return mapping
 
 
+def _normalize_counter(value, name):
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ProtocolError(f"{name} must be a non-negative integer or null")
+    try:
+        number = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ProtocolError(f"{name} must be a non-negative integer or null") from exc
+    if number < 0 or number != value:
+        raise ProtocolError(f"{name} must be a non-negative integer or null")
+    return number
+
+
+def _normalize_counter_pair(value, name, optional=False):
+    if value is None and optional:
+        return None
+    if not isinstance(value, dict):
+        raise ProtocolError(f"{name} must be an object")
+    pair = {
+        "queries": _normalize_counter(value.get("queries"), f"{name}.queries"),
+        "hits": _normalize_counter(value.get("hits"), f"{name}.hits"),
+    }
+    if pair["queries"] is None or pair["hits"] is None:
+        raise ProtocolError(f"{name} must include queries and hits")
+    return pair
+
+
+def _normalize_metric_counters(value, name):
+    if not isinstance(value, dict):
+        raise ProtocolError(f"{name} must be an object")
+    prompt = value.get("prompt")
+    if prompt is not None:
+        if not isinstance(prompt, dict):
+            raise ProtocolError(f"{name}.prompt must be an object or null")
+        prompt = {
+            "tokens": _normalize_counter(
+                prompt.get("tokens"), f"{name}.prompt.tokens"
+            ),
+            "count": _normalize_counter(
+                prompt.get("count"), f"{name}.prompt.count"
+            ),
+        }
+    return {
+        "prefix": _normalize_counter_pair(
+            value.get("prefix", {}),
+            f"{name}.prefix",
+        ),
+        "external": _normalize_counter_pair(
+            value.get("external"),
+            f"{name}.external",
+            optional=True,
+        ),
+        "requests": _normalize_counter(value.get("requests"), f"{name}.requests"),
+        "prompt": prompt,
+    }
+
+
+def _normalize_metrics(value):
+    if value is None:
+        value = {}
+    if not isinstance(value, dict):
+        raise ProtocolError("metrics must be an object keyed by port")
+    if len(value) > 128:
+        raise ProtocolError("metrics contains too many endpoints")
+    metrics = {}
+    for raw_port, raw_values in value.items():
+        port = str(raw_port).strip()
+        if not port.isdigit() or not 1 <= int(port) <= 65535:
+            raise ProtocolError(f"invalid metrics port: {raw_port!r}")
+        counters = _normalize_metric_counters(raw_values, f"metrics[{port}]")
+        raw_metric_engines = raw_values.get("metric_engines", {})
+        if raw_metric_engines is None:
+            raw_metric_engines = {}
+        if not isinstance(raw_metric_engines, dict):
+            raise ProtocolError(f"metrics[{port}].metric_engines must be an object")
+        if len(raw_metric_engines) > 128:
+            raise ProtocolError(f"metrics[{port}].metric_engines contains too many Engines")
+
+        metric_engines = {}
+        for raw_engine_id, raw_engine_counters in raw_metric_engines.items():
+            engine_id = str(raw_engine_id).strip()
+            if not engine_id or len(engine_id) > 128:
+                raise ProtocolError(
+                    f"metrics[{port}].metric_engines has an invalid Engine ID"
+                )
+            if engine_id in metric_engines:
+                raise ProtocolError(
+                    f"metrics[{port}].metric_engines has duplicate Engine ID {engine_id!r}"
+                )
+            metric_engines[engine_id] = _normalize_metric_counters(
+                raw_engine_counters,
+                f"metrics[{port}].metric_engines[{engine_id}]",
+            )
+        counters["metric_engines"] = metric_engines
+        metrics[port] = counters
+    return metrics
+
+
 def normalize_sample(payload):
     """Validate an Agent sample and return a normalized JSON-safe dictionary."""
     if not isinstance(payload, dict):
@@ -232,12 +331,16 @@ def normalize_sample(payload):
     if status == "ok" and not loads:
         raise ProtocolError("an ok sample must include at least one NPU load")
     mapping = _normalize_mapping(payload.get("engine_npu_map"), loads, status)
+    metrics = _normalize_metrics(payload.get("metrics"))
 
     error = str(payload.get("error") or "").strip()
     if len(error) > 500:
         error = error[:500]
     if status == "error" and not error:
         error = "NPU collection failed"
+    metrics_error = str(payload.get("metrics_error") or "").strip()
+    if len(metrics_error) > 1000:
+        metrics_error = metrics_error[:1000]
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -247,6 +350,8 @@ def normalize_sample(payload):
         "status": status,
         "npu_loads": loads,
         "engine_npu_map": {engine: list(cards) for engine, cards in mapping.items()},
+        "metrics": metrics,
+        "metrics_error": metrics_error,
         "error": error,
     }
 

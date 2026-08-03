@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Master HTTP Collector for distributed happy-infer NPU Agents."""
+"""Master HTTP Collector for distributed happy-infer node Agents."""
 
 import argparse
 import hmac
@@ -85,31 +85,49 @@ class ClusterStore:
         self.accepted_samples = 0
         self.rejected_samples = 0
 
+    def collection_targets(self, node_ip):
+        node_ip = normalize_node_ip(node_ip)
+        return [
+            {
+                "engine": entry["engine"],
+                "host": node_ip,
+                "port": int(entry["port"]),
+            }
+            for entry in self.engine_layout.get(node_ip, [])
+        ]
+
     def _apply_engine_layout(self, sample):
         layout = self.engine_layout.get(sample["node_ip"])
-        if not layout or sample["status"] != "ok":
-            return sample
-
-        cards = sorted(sample["npu_loads"], key=lambda value: int(value))
-        engine_count = len(layout)
-        cards_per_engine, remainder = divmod(len(cards), engine_count)
-        if remainder:
-            raise ProtocolError(
-                f"node_ip {sample['node_ip']} reports {len(cards)} NPU devices, "
-                f"which cannot be evenly divided across {engine_count} Proxy Engines"
-            )
-        if cards_per_engine == 0:
-            raise ProtocolError(
-                f"node_ip {sample['node_ip']} has fewer NPU devices than Proxy Engines"
-            )
-
-        mapping = {}
-        for index, entry in enumerate(layout):
-            offset = index * cards_per_engine
-            mapping[entry["engine"]] = cards[offset:offset + cards_per_engine]
-
         normalized = dict(sample)
-        normalized["engine_npu_map"] = mapping
+        if not layout:
+            normalized["engine_metrics"] = {}
+            return normalized
+
+        if sample["status"] == "ok":
+            cards = sorted(sample["npu_loads"], key=lambda value: int(value))
+            engine_count = len(layout)
+            cards_per_engine, remainder = divmod(len(cards), engine_count)
+            if remainder:
+                raise ProtocolError(
+                    f"node_ip {sample['node_ip']} reports {len(cards)} NPU devices, "
+                    f"which cannot be evenly divided across {engine_count} Proxy Engines"
+                )
+            if cards_per_engine == 0:
+                raise ProtocolError(
+                    f"node_ip {sample['node_ip']} has fewer NPU devices than Proxy Engines"
+                )
+
+            mapping = {}
+            for index, entry in enumerate(layout):
+                offset = index * cards_per_engine
+                mapping[entry["engine"]] = cards[offset:offset + cards_per_engine]
+            normalized["engine_npu_map"] = mapping
+
+        normalized["engine_metrics"] = {
+            entry["engine"]: sample["metrics"][str(entry["port"])]
+            for entry in layout
+            if str(entry["port"]) in sample.get("metrics", {})
+        }
         return normalized
 
     def _prune_locked(self, now):
@@ -226,6 +244,9 @@ class ClusterStore:
                     "last_received_at": None if latest is None else latest["received_at"],
                     "sequence": None if latest is None else latest["sequence"],
                     "error": "" if latest is None else latest.get("error", ""),
+                    "metrics_error": (
+                        "" if latest is None else latest.get("metrics_error", "")
+                    ),
                 }
             )
 
@@ -237,8 +258,10 @@ class ClusterStore:
             engine_names = set()
             for sample in successful_window:
                 engine_names.update(sample.get("engine_npu_map", {}))
+                engine_names.update(sample.get("engine_metrics", {}))
             if latest:
                 engine_names.update(latest.get("engine_npu_map", {}))
+                engine_names.update(latest.get("engine_metrics", {}))
 
             latest_engine_loads = (
                 calculate_engine_loads(latest) if latest and state == "ok" else {}
@@ -271,6 +294,25 @@ class ClusterStore:
                         "state": state,
                         "age_seconds": age,
                         "error": "" if latest is None else latest.get("error", ""),
+                        "metrics": (
+                            None
+                            if latest is None
+                            else latest.get("engine_metrics", {}).get(engine)
+                        ),
+                        "metrics_error": (
+                            "" if latest is None else latest.get("metrics_error", "")
+                        ),
+                        "metric_engine_ids": (
+                            []
+                            if latest is None
+                            else list(
+                                (
+                                    latest.get("engine_metrics", {})
+                                    .get(engine, {})
+                                    .get("metric_engines", {})
+                                ).keys()
+                            )
+                        ),
                     }
                 )
 
@@ -591,6 +633,7 @@ def make_handler(store, token=None, verify_source_ip=False, refresh_seconds=5.0)
                     "node_ip": sample["node_ip"],
                     "sequence": sample["sequence"],
                     "received_at": sample["received_at"],
+                    "metrics_targets": store.collection_targets(sample["node_ip"]),
                 },
             )
 
@@ -608,6 +651,27 @@ def make_handler(store, token=None, verify_source_ip=False, refresh_seconds=5.0)
                         "cluster_state": snapshot["cluster_state"],
                         "active_nodes": snapshot["active_nodes"],
                         "expected_nodes": snapshot["expected_nodes"],
+                    },
+                )
+                return
+            if parsed.path == "/api/v1/agent-config":
+                if not self._authorized():
+                    self._json(401, {"error": "invalid bearer token"})
+                    return
+                raw_node_ip = parse_qs(parsed.query).get("node_ip", [""])[0]
+                try:
+                    node_ip = normalize_node_ip(raw_node_ip)
+                except ProtocolError as exc:
+                    self._json(400, {"error": str(exc)})
+                    return
+                if store.expected_ips and node_ip not in store.expected_ips:
+                    self._json(403, {"error": f"node_ip {node_ip} is not allowed"})
+                    return
+                self._json(
+                    200,
+                    {
+                        "node_ip": node_ip,
+                        "metrics_targets": store.collection_targets(node_ip),
                     },
                 )
                 return

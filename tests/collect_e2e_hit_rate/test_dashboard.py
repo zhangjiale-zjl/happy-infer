@@ -3,11 +3,14 @@ import socket
 import tempfile
 import unittest
 from collections import deque
+from unittest.mock import Mock, patch
 from datetime import datetime, timezone
 
 from collect_e2e_hit_rate.collect_e2e_hit_rate import (
+    MetricsFetchError,
     MetricsSnapshot,
     build_dashboard_rows,
+    build_distributed_metrics_snapshot,
     build_distributed_npu_engine_aliases,
     build_report_sample,
     counter_delta,
@@ -21,6 +24,7 @@ from collect_e2e_hit_rate.collect_e2e_hit_rate import (
     render_dashboard,
     render_html_report,
     render_session_summary,
+    run_watch,
     select_npu_load_window,
     select_window_baseline,
     summarize_npu_load_history,
@@ -301,6 +305,12 @@ class TestDistributedNpuDashboard(unittest.TestCase):
                     "avg": 25.0,
                     "min": 10.0,
                     "max": 40.0,
+                    "metrics": {
+                        "prefix": {"queries": 100, "hits": 40},
+                        "external": {"queries": 60, "hits": 30},
+                        "requests": 5,
+                        "prompt": {"tokens": 5000, "count": 5},
+                    },
                 },
                 {
                     "node_ip": "10.0.0.12",
@@ -310,12 +320,31 @@ class TestDistributedNpuDashboard(unittest.TestCase):
                     "avg": 65.0,
                     "min": 50.0,
                     "max": 80.0,
+                    "metrics": {
+                        "prefix": {"queries": 200, "hits": 80},
+                        "external": {"queries": 120, "hits": 60},
+                        "requests": 10,
+                        "prompt": {"tokens": 12000, "count": 10},
+                    },
                 },
             ],
             "nodes": [
-                {"node_ip": "10.0.0.11", "state": "ok", "error": ""},
-                {"node_ip": "10.0.0.12", "state": "ok", "error": ""},
+                {
+                    "node_ip": "10.0.0.11",
+                    "state": "ok",
+                    "error": "",
+                    "metrics_error": "",
+                },
+                {
+                    "node_ip": "10.0.0.12",
+                    "state": "ok",
+                    "error": "",
+                    "metrics_error": "",
+                },
             ],
+            "active_nodes": 2,
+            "expected_nodes": 2,
+            "cluster_state": "ok",
             "total": {
                 "now": 50.0,
                 "avg": 45.0,
@@ -364,6 +393,70 @@ class TestDistributedNpuDashboard(unittest.TestCase):
             aliases[("10.0.0.11", "Engine1:8001")],
             "10.0.0.11:8001/Engine0",
         )
+
+    def test_builds_hit_rate_snapshot_only_from_agent_metrics(self):
+        snapshot = build_distributed_metrics_snapshot(
+            self.distributed_snapshot(),
+            [("10.0.0.11", 8000), ("10.0.0.12", 8001)],
+        )
+        self.assertEqual(
+            snapshot.prefix["10.0.0.11:8000/Engine0"]["hits"],
+            40,
+        )
+        self.assertEqual(
+            snapshot.external["10.0.0.12:8001/Engine0"]["queries"],
+            120,
+        )
+        self.assertEqual(snapshot.total_requests, 15)
+        self.assertEqual(snapshot.total_prompt_tokens, 17000)
+        self.assertEqual(snapshot.total_prompt_count, 15)
+
+    def test_rejects_incomplete_agent_metrics_without_polluting_window(self):
+        distributed = self.distributed_snapshot()
+        distributed["rows"][1]["metrics"] = None
+        with self.assertRaisesRegex(MetricsFetchError, "metrics incomplete"):
+            build_distributed_metrics_snapshot(
+                distributed,
+                [("10.0.0.11", 8000), ("10.0.0.12", 8001)],
+            )
+
+    def test_distributed_watch_never_polls_remote_metrics_directly(self):
+        recorder = Mock()
+        recorder.samples = []
+        with (
+            patch(
+                "collect_e2e_hit_rate.collect_e2e_hit_rate."
+                "start_distributed_npu_master_process",
+                return_value=(Mock(), "http://127.0.0.1:9108"),
+            ),
+            patch(
+                "collect_e2e_hit_rate.collect_e2e_hit_rate."
+                "fetch_distributed_npu_snapshot",
+                return_value=self.distributed_snapshot(),
+            ),
+            patch(
+                "collect_e2e_hit_rate.collect_e2e_hit_rate."
+                "collect_metrics_snapshot"
+            ) as direct_fetch,
+            patch(
+                "collect_e2e_hit_rate.collect_e2e_hit_rate."
+                "WatchReportRecorder",
+                return_value=recorder,
+            ),
+            patch(
+                "collect_e2e_hit_rate.collect_e2e_hit_rate.time.sleep",
+                side_effect=KeyboardInterrupt,
+            ),
+            patch("builtins.print"),
+        ):
+            run_watch(
+                [("10.0.0.11", 8000), ("10.0.0.12", 8001)],
+                window_seconds=10.0,
+                refresh_seconds=5.0,
+                npu_master=True,
+                npu_master_config="start_proxy.sh",
+            )
+        direct_fetch.assert_not_called()
 
     def test_distributed_loads_merge_into_dashboard_and_report_fields(self):
         current = self.metrics_snapshot()

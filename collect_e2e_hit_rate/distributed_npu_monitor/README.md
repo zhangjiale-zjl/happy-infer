@@ -1,9 +1,10 @@
 # Distributed NPU Monitor
 
-这是一个轻量分布式 NPU 采集组件。推荐由 `collect_e2e_hit_rate.py --npu-master` 以独立子进程拉起 `distributed_npu_server.py`，将远端 NPU 负载、命中率终端表、过程数据和 HTML 折线报告放在一起；独立 Master 脚本仍保留用于调试。
+这是一个轻量分布式采集组件。推荐由 `collect_e2e_hit_rate.py --npu-master` 以独立子进程拉起 `distributed_npu_server.py`，将各节点的 metrics、NPU 负载、命中率终端表、过程数据和 HTML 折线报告放在一起；独立 Master 脚本仍保留用于调试。
 
 - 主节点从已有 Proxy `--config` 中解析 `--prefiller-hosts/--prefiller-ports`，得到每个 IP 上的 Engine 及其顺序；
-- 每个计算节点的 Agent 每 5 秒执行一次本机 `npu-smi info`，上报每个 NPU 逻辑设备（Die）的 `AICore(%)` 计算负载；
+- 每个计算节点的 Agent 每 5 秒采集一次本节点各 Engine 的 `/metrics`，同时执行本机 `npu-smi info`，将累计 metrics、`/metrics` 中的 Engine ID（例如 `Engine0`、`Engine1`）和每个 NPU 逻辑设备（Die）的 `AICore(%)` 一次上报；
+- Master 只下发当前节点在 Proxy 配置中的 Engine 端口、接收 Agent 样本并提供快照，不再从主节点直接请求远端 Engine；
 - Collector 自动用“该 IP 的 NPU 逻辑设备数 ÷ 该 IP 的 Engine 数量”计算每个 Engine 的设备数；
 - Engine 按 Proxy 配置顺序、NPU 按全局 Device/Die ID 升序连续映射，无需用户指定数量；
 - 仅使用 Python 标准库，不接入 Prometheus。
@@ -19,7 +20,7 @@ python collect_e2e_hit_rate/collect_e2e_hit_rate.py \
   --npu-master
 ```
 
-Master 与 collect 保持为两个独立文件和进程，默认监听 `0.0.0.0:9108`；collect 仅通过 HTTP JSON API 读取它的快照。终端中每个命中率 Engine 行直接显示远端 NPU Devices 和 AICore Now/Avg/Min/Max；每次刷新也写入 JSONL，`Ctrl+C` 后生成包含 NPU 折线的 HTML 报告。
+Master 与 collect 保持为两个独立文件和进程，默认监听 `0.0.0.0:9108`；collect 仅通过 HTTP JSON API 读取它的快照，不会再逐个访问 8 个节点的 `/metrics`。终端中每个命中率 Engine 行直接显示 Agent 上报的命中率和远端 NPU Devices、AICore Now/Avg/Min/Max；每次刷新也写入 JSONL，`Ctrl+C` 后生成包含 NPU 折线的 HTML 报告。
 
 8 个计算节点各自无参数启动 Agent：
 
@@ -33,7 +34,7 @@ Agent 默认连接 `http://happy-infer-master:9108`，因此需要通过 DNS 或
 10.0.0.1 happy-infer-master
 ```
 
-`node_ip` 会根据通往 Collector 的本机路由自动探测，不需要单独指定。默认端口为 `9108`，统计窗口为 `10s`，终端刷新间隔为 `5s`，Agent 上报间隔为 `5s`。
+`node_ip` 会根据通往 Master 的本机路由自动探测，不需要单独指定。Agent 启动后向 Master 查询本 IP 对应的 Engine 端口，只采集这些本地端口。默认端口为 `9108`，统计窗口为 `10s`，终端刷新间隔为 `5s`，Agent 采集和上报间隔为 `5s`。
 
 如果集群不使用默认主机名，可通过环境变量统一配置：
 
@@ -97,7 +98,7 @@ Updated: 2026-07-30 20:45:00  Window: 10s  Refresh: 5s  Nodes: 8/8
 
 | 进程 | 参数 | 默认值 | 说明 |
 |---|---|---:|---|
-| collect | `--npu-master` | 关闭 | 在命中率 `--watch` 内拉起 Master 并合并远端 NPU 数据 |
+| collect | `--npu-master` | 关闭 | 在命中率 `--watch` 内拉起 Master；命中率 metrics 与 NPU 数据均来自各节点 Agent |
 | collect | `--npu-master-listen` | `0.0.0.0` | Agent 上报监听地址 |
 | collect | `--npu-master-port` | `9108` | Agent 上报端口 |
 | Collector | `--config` | 无 | 现有 Proxy 启动命令或 JSON 配置 |
@@ -108,6 +109,7 @@ Updated: 2026-07-30 20:45:00  Window: 10s  Refresh: 5s  Nodes: 8/8
 | Collector | `--retention` | `1h` | 主节点内存中的过程样本保留时间 |
 | Agent | `--server` | `http://happy-infer-master:9108` | Collector 地址，也可用 `HAPPY_INFER_NPU_SERVER` 设置 |
 | Agent | `--node-ip` | 自动探测 | 使用通往 Collector 的本机路由地址，也可用 `HAPPY_INFER_NPU_NODE_IP` 设置 |
+| Agent | `--metrics-host` | 当前节点 IP | 覆盖本地 Engine metrics 的访问地址，也可用 `HAPPY_INFER_METRICS_HOST` 设置 |
 | Agent | `--interval` | `5s` | 采集和上报间隔 |
 | Agent | `--once` | 关闭 | 仅采集并上报一次，适合连通性验证 |
 
@@ -117,4 +119,4 @@ Updated: 2026-07-30 20:45:00  Window: 10s  Refresh: 5s  Nodes: 8/8
 export HAPPY_INFER_NPU_TOKEN='replace-with-a-random-token'
 ```
 
-Collector 还提供 `GET /api/v1/snapshot?window=10s`、`GET /healthz` 和浏览器状态页 `GET /`。
+Master 还提供 `GET /api/v1/agent-config?node_ip=...`、`GET /api/v1/snapshot?window=10s`、`GET /healthz` 和浏览器状态页 `GET /`。`snapshot.rows[*].metric_engine_ids` 为 Agent 上报的 metrics Engine ID，完整的逐 Engine 累计值保留在 `snapshot.rows[*].metrics.metric_engines`。
