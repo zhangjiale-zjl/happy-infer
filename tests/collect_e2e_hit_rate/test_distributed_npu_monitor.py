@@ -24,6 +24,7 @@ from collect_e2e_hit_rate.distributed_npu_monitor.server import (
     ClusterStore,
     build_engine_layout,
     create_server,
+    render_prometheus_metrics,
     render_terminal,
 )
 
@@ -375,6 +376,26 @@ class TestCollectorHttp(unittest.TestCase):
         self.assertIn("55.0% / 55.0% / 55.0% / 55.0%", terminal)
         self.assertIn("NPU Load Now/Avg/Min/Max", terminal)
 
+        metrics_request = Request(
+            self.base_url + "/metrics",
+            headers={"Authorization": "Bearer secret"},
+        )
+        with urlopen(metrics_request, timeout=2.0) as response:
+            prometheus = response.read().decode("utf-8")
+            self.assertIn("text/plain", response.headers["Content-Type"])
+        self.assertIn("happy_infer_cluster_up 1", prometheus)
+        self.assertIn(
+            'happy_infer_npu_aicore_percent{engine="Engine0",node_ip="10.0.0.11",statistic="now"} 55',
+            prometheus,
+        )
+        self.assertIn(
+            'happy_infer_prefix_cache_queries_total{engine="Engine0",metric_engine="Engine0",node_ip="10.0.0.11"} 100',
+            prometheus,
+        )
+        self.assertIn(
+            'happy_infer_e2e_prefix_cache_hit_ratio{engine="Engine0",metric_engine="Engine0",node_ip="10.0.0.11"} 0.7',
+            prometheus,
+        )
 
         with urlopen(self.base_url + "/", timeout=2.0) as response:
             page = response.read().decode("utf-8")
@@ -393,6 +414,17 @@ class TestCollectorHttp(unittest.TestCase):
             [{"engine": "Engine0", "host": "10.0.0.11", "port": 8000}],
         )
 
+    def test_prometheus_endpoint_requires_token_when_configured(self):
+        with self.assertRaises(HTTPError) as context:
+            urlopen(self.base_url + "/metrics", timeout=2.0)
+        self.assertEqual(context.exception.code, 401)
+        context.exception.close()
+
+    def test_prometheus_text_renderer_handles_empty_snapshot(self):
+        text = render_prometheus_metrics(self.store.snapshot(window_seconds=10.0))
+        self.assertIn("# TYPE happy_infer_cluster_up gauge", text)
+        self.assertIn("happy_infer_cluster_up 0", text)
+
     def test_rejects_missing_token(self):
         request = Request(
             self.base_url + "/api/v1/samples",
@@ -403,6 +435,7 @@ class TestCollectorHttp(unittest.TestCase):
         with self.assertRaises(HTTPError) as context:
             urlopen(request, timeout=2.0)
         self.assertEqual(context.exception.code, 401)
+        context.exception.close()
 
 
 if __name__ == "__main__":

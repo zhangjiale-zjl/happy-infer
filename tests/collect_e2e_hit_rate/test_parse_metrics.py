@@ -7,16 +7,18 @@ import contextlib
 import io
 import json
 import os
-import shutil
 import tempfile
+from pathlib import Path
 
 from collect_e2e_hit_rate.collect_e2e_hit_rate import (
+    DashboardConfig,
+    DashboardView,
     build_parser,
-    collect_metrics,
-    compute_delta,
+    collect_metrics_snapshot,
+    main,
+    parse_dashboard_config_data,
+    parse_dashboard_config_file,
     format_endpoint,
-    load_cache,
-    merge_and_print,
     namespace_metrics,
     parse_config_file,
     parse_endpoint,
@@ -24,7 +26,6 @@ from collect_e2e_hit_rate.collect_e2e_hit_rate import (
     parse_metrics,
     parse_proxy_config_file,
     parse_proxy_config_text,
-    save_cache,
 )
 
 
@@ -126,102 +127,6 @@ class TestParseMetrics(unittest.TestCase):
 
 
 
-class TestIncrementalMode(unittest.TestCase):
-    def setUp(self):
-        self.tmpdir = tempfile.mkdtemp()
-        self.cache_file = os.path.join(self.tmpdir, "cache.json")
-
-    def tearDown(self):
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-    def test_save_and_load_cache_roundtrip(self):
-        prefix = {"0": {"queries": 100, "hits": 50}}
-        external = {"0": {"queries": 200, "hits": 80}}
-        save_cache(prefix, external, self.cache_file)
-        loaded_prefix, loaded_external = load_cache(self.cache_file)
-        self.assertEqual(loaded_prefix, prefix)
-        self.assertEqual(loaded_external, external)
-
-    def test_load_cache_not_exists(self):
-        loaded_prefix, loaded_external = load_cache(self.cache_file)
-        self.assertIsNone(loaded_prefix)
-        self.assertIsNone(loaded_external)
-
-    def test_compute_delta_first_run(self):
-        current = {"0": {"queries": 100, "hits": 50}}
-        delta = compute_delta(current, None)
-        self.assertEqual(delta, current)
-
-    def test_compute_delta_incremental(self):
-        prev = {"0": {"queries": 100, "hits": 30}}
-        curr = {"0": {"queries": 250, "hits": 80}}
-        delta = compute_delta(curr, prev)
-        self.assertEqual(delta["0"]["queries"], 150)
-        self.assertEqual(delta["0"]["hits"], 50)
-
-    def test_compute_delta_new_engine(self):
-        prev = {"0": {"queries": 100, "hits": 30}}
-        curr = {"0": {"queries": 250, "hits": 80},
-                "1": {"queries": 60, "hits": 20}}
-        delta = compute_delta(curr, prev)
-        self.assertEqual(delta["0"]["queries"], 150)
-        self.assertEqual(delta["0"]["hits"], 50)
-        self.assertEqual(delta["1"]["queries"], 60)
-        self.assertEqual(delta["1"]["hits"], 20)
-
-    def test_compute_delta_vanished_engine(self):
-        prev = {"0": {"queries": 100, "hits": 30},
-                "1": {"queries": 50, "hits": 10}}
-        curr = {"0": {"queries": 250, "hits": 80}}
-        delta = compute_delta(curr, prev)
-        self.assertEqual(delta["0"]["queries"], 150)
-        self.assertEqual(delta["0"]["hits"], 50)
-        self.assertEqual(delta["1"]["queries"], -50)
-        self.assertEqual(delta["1"]["hits"], -10)
-
-    def test_save_cache_empty(self):
-        save_cache({}, {}, self.cache_file)
-        loaded_prefix, loaded_external = load_cache(self.cache_file)
-        self.assertEqual(loaded_prefix, {})
-        self.assertEqual(loaded_external, {})
-
-
-class TestEndToEndHitRate(unittest.TestCase):
-    @staticmethod
-    def _render(prefix, external):
-        output = io.StringIO()
-        with contextlib.redirect_stdout(output):
-            merge_and_print(prefix, external)
-        return output.getvalue()
-
-    def test_uses_actual_queries_instead_of_inflated_prefix_queries(self):
-        prefix = {"0": {"queries": 1000, "hits": 20}}
-        external = {"0": {"queries": 80, "hits": 40}}
-
-        output = self._render(prefix, external)
-
-        self.assertIn("actual_queries=100", output)
-        self.assertIn("total_hits=60", output)
-        self.assertIn("hit_rate=60.00%", output)
-
-    def test_multiple_dp_engines_are_aggregated_before_rate_calculation(self):
-        prefix = {
-            "0": {"queries": 1000, "hits": 20},
-            "1": {"queries": 1000, "hits": 30},
-        }
-        external = {
-            "0": {"queries": 80, "hits": 40},
-            "1": {"queries": 70, "hits": 35},
-        }
-
-        output = self._render(prefix, external)
-
-        self.assertIn(
-            "Total: actual_queries=200, total_hits=125, hit_rate=62.50%",
-            output,
-        )
-
-
 class TestMultipleEndpoints(unittest.TestCase):
     def test_parse_ipv4_endpoint(self):
         self.assertEqual(parse_endpoint("10.0.0.1:8000"), ("10.0.0.1", 8000))
@@ -270,26 +175,23 @@ class TestMultipleEndpoints(unittest.TestCase):
             ]),
         ]
 
-        with contextlib.redirect_stderr(io.StringIO()):
-            prefix, external = collect_metrics([
+        snapshot = collect_metrics_snapshot(
+            [
                 ("10.0.0.1", 8000),
                 ("10.0.0.2", 8001),
-            ])
+            ],
+            quiet=True,
+        )
 
         self.assertEqual(
-            set(prefix),
+            set(snapshot.prefix),
             {"10.0.0.1:8000/Engine0", "10.0.0.2:8001/Engine0"},
         )
-        self.assertEqual(external["10.0.0.2:8001/Engine0"]["hits"], 35)
-        self.assertEqual(fetch.call_count, 2)
-
-        output = io.StringIO()
-        with contextlib.redirect_stdout(output):
-            merge_and_print(prefix, external)
-        self.assertIn(
-            "Total: actual_queries=200, total_hits=125, hit_rate=62.50%",
-            output.getvalue(),
+        self.assertEqual(
+            snapshot.external["10.0.0.2:8001/Engine0"]["hits"],
+            35,
         )
+        self.assertEqual(fetch.call_count, 2)
 
     def test_parse_json_config_single_endpoint(self):
         config = '{"ip": "10.0.0.1", "port": 8000}'
@@ -426,10 +328,146 @@ class TestMultipleEndpoints(unittest.TestCase):
         args = build_parser().parse_args(["--config", "start_proxy.sh"])
         self.assertEqual(str(args.config_file), "start_proxy.sh")
 
-    def test_parser_uses_ten_second_default_window(self):
+    def test_dashboard_is_the_default_execution_mode(self):
         args = build_parser().parse_args([])
-        self.assertEqual(args.window, 10.0)
-        self.assertEqual(args.refresh, 5.0)
+        self.assertTrue(args.watch)
+        self.assertIsNone(args.window)
+        self.assertIsNone(args.refresh)
+        self.assertIsNone(args.report_dir)
+        self.assertIsNone(args.html_report)
+
+    def test_legacy_incremental_options_are_removed(self):
+        for argv in (
+            ("--inc",),
+            ("--incremental",),
+            ("--cache-file", "cache.json"),
+            ("--reset",),
+            ("--reset-cache",),
+        ):
+            with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    build_parser().parse_args(argv)
+
+    def test_html_report_flags_override_the_default(self):
+        self.assertTrue(build_parser().parse_args(["--html-report"]).html_report)
+        self.assertFalse(build_parser().parse_args(["--no-html-report"]).html_report)
+
+    def test_dashboard_config_controls_order_and_watch_settings(self):
+        config = parse_dashboard_config_data(
+            {
+                "metrics_source": "agent",
+                "html_report": "on",
+                "window": "10s",
+                "refresh": "5s",
+                "columns": {
+                    "e2e_hit": "on",
+                    "prompt_tokens": "off",
+                    "valid_tokens": "on",
+                },
+                "charts": {
+                    "avg_prompt": "on",
+                    "e2e_hit": "off",
+                    "npu_load": "off",
+                },
+            }
+        )
+        self.assertEqual(config.metrics_source, "agent")
+        self.assertTrue(config.html_report)
+        self.assertEqual(config.window_seconds, 10.0)
+        self.assertEqual(config.refresh_seconds, 5.0)
+        self.assertEqual(
+            config.view.columns,
+            ("engine", "e2e_hit", "valid_tokens"),
+        )
+        self.assertEqual(config.view.charts, ("avg_prompt",))
+
+    def test_engine_column_cannot_be_configured(self):
+        with self.assertRaisesRegex(ValueError, "fixed as the first column"):
+            parse_dashboard_config_data(
+                {"columns": {"engine": "off", "e2e_hit": "on"}}
+            )
+
+    def test_main_applies_dashboard_config_to_watch(self):
+        view = DashboardView(
+            columns=("engine", "e2e_hit"),
+            charts=("e2e_hit",),
+        )
+        config = DashboardConfig(
+            view=view,
+            metrics_source="agent",
+            html_report=True,
+            window_seconds=12.0,
+            refresh_seconds=4.0,
+            report_dir=Path("configured_reports"),
+        )
+        with (
+            patch(
+                "collect_e2e_hit_rate.collect_e2e_hit_rate.parse_dashboard_config_file",
+                return_value=config,
+            ),
+            patch(
+                "collect_e2e_hit_rate.collect_e2e_hit_rate.parse_config_file",
+                return_value=[("10.0.0.11", 8000)],
+            ),
+            patch(
+                "collect_e2e_hit_rate.collect_e2e_hit_rate.run_watch",
+            ) as watch,
+            patch.object(
+                __import__("sys"),
+                "argv",
+                [
+                    "collect_e2e_hit_rate.py",
+                    "--config",
+                    "start_proxy.sh",
+                    "--npu-master",
+                    "--dashboard-config",
+                    "dashboard.yaml",
+                ],
+            ),
+        ):
+            main()
+
+        args, kwargs = watch.call_args
+        self.assertEqual(args[:4], (
+            [("10.0.0.11", 8000)],
+            12.0,
+            4.0,
+            Path("configured_reports"),
+        ))
+        self.assertEqual(kwargs["metrics_source"], "agent")
+        self.assertTrue(kwargs["html_report"])
+        self.assertIs(kwargs["view"], view)
+
+    def test_dashboard_yaml_config_resolves_relative_report_dir(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config_file = Path(directory) / "dashboard.yaml"
+            config_file.write_text(
+                "\n".join(
+                    [
+                        "metrics_source: master",
+                        "html_report: on",
+                        "window: 15s",
+                        "refresh: 3s",
+                        "report_dir: reports",
+                        "columns:",
+                        "  npu_load: on",
+                        "  e2e_hit: on",
+                        "charts:",
+                        "  e2e_hit: on",
+                        "  npu_load: on",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            config = parse_dashboard_config_file(config_file)
+
+        self.assertEqual(config.metrics_source, "master")
+        self.assertTrue(config.html_report)
+        self.assertEqual(config.window_seconds, 15.0)
+        self.assertEqual(config.refresh_seconds, 3.0)
+        self.assertEqual(config.report_dir, Path(directory) / "reports")
+        self.assertEqual(config.view.columns, ("engine", "npu_load", "e2e_hit"))
+        self.assertEqual(config.view.charts, ("e2e_hit", "npu_load"))
 
     def test_parser_accepts_npu_master_process(self):
         args = build_parser().parse_args([
@@ -442,55 +480,6 @@ class TestMultipleEndpoints(unittest.TestCase):
         self.assertEqual(args.npu_master_port, 9108)
         self.assertEqual(args.npu_master_stale_after, 15.0)
 
-class TestArgumentParsing(unittest.TestCase):
-    """参数解析：确保 dest 属性名与代码中使用的属性名一致"""
-
-    @staticmethod
-    def _build_parser():
-        parser = argparse.ArgumentParser(description="vLLM Prefix Cache")
-        parser.add_argument('-H', '--host', default='localhost')
-        parser.add_argument('-p', '--port', type=int, default=8000)
-        parser.add_argument('--inc', '--incremental', dest='incremental', action='store_true')
-        parser.add_argument('-c', '--cache-file', default='.vllm_metrics_cache.json')
-        parser.add_argument('--reset', '--reset-cache', dest='reset_cache', action='store_true')
-        return parser
-
-    def test_default_attributes_exist(self):
-        """确保代码中使用的属性名 args.incremental / args.reset_cache 存在"""
-        parser = self._build_parser()
-        args = parser.parse_args([])
-        self.assertFalse(args.incremental)
-        self.assertFalse(args.reset_cache)
-        self.assertEqual(args.host, 'localhost')
-        self.assertEqual(args.port, 8000)
-
-    def test_inc_flag(self):
-        """--inc 设置 args.incremental=True"""
-        args = self._build_parser().parse_args(['--inc'])
-        self.assertTrue(args.incremental)
-
-    def test_incremental_flag(self):
-        """--incremental 设置 args.incremental=True"""
-        args = self._build_parser().parse_args(['--incremental'])
-        self.assertTrue(args.incremental)
-
-    def test_reset_flag(self):
-        """--reset 设置 args.reset_cache=True"""
-        args = self._build_parser().parse_args(['--reset'])
-        self.assertTrue(args.reset_cache)
-
-    def test_reset_cache_flag(self):
-        """--reset-cache 设置 args.reset_cache=True"""
-        args = self._build_parser().parse_args(['--reset-cache'])
-        self.assertTrue(args.reset_cache)
-
-    def test_combined_flags(self):
-        """组合参数"""
-        args = self._build_parser().parse_args(['--inc', '--reset', '-H', '10.0.0.1', '-p', '9090'])
-        self.assertTrue(args.incremental)
-        self.assertTrue(args.reset_cache)
-        self.assertEqual(args.host, '10.0.0.1')
-        self.assertEqual(args.port, 9090)
 
 
 if __name__ == "__main__":

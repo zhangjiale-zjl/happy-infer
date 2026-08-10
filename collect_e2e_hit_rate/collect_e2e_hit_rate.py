@@ -1070,113 +1070,6 @@ def collect_metrics_snapshot(endpoints, quiet=False):
     )
 
 
-def collect_metrics(endpoints):
-    """Keep the original two-value API for existing callers."""
-    snapshot = collect_metrics_snapshot(endpoints)
-    return snapshot.prefix, snapshot.external
-
-
-def save_cache(prefix, external, cache_file):
-    data = {
-        "prefix": {k: v for k, v in prefix.items()},
-        "external": {k: v for k, v in external.items()}
-    }
-    with open(cache_file, "w") as f:
-        json.dump(data, f, indent=2)
-
-
-def load_cache(cache_file):
-    if not Path(cache_file).exists():
-        return None, None
-    with open(cache_file, "r") as f:
-        data = json.load(f)
-    prefix = defaultdict(lambda: {"queries": 0, "hits": 0})
-    external = defaultdict(lambda: {"queries": 0, "hits": 0})
-    for k, v in data.get("prefix", {}).items():
-        prefix[k] = v
-    for k, v in data.get("external", {}).items():
-        external[k] = v
-    return dict(prefix), dict(external)
-
-
-def compute_delta(current, previous):
-    """计算增量：当前值 - 上一次值"""
-    if previous is None:
-        return current
-    delta = {}
-    all_keys = set(current.keys()) | set(previous.keys())
-    for k in all_keys:
-        cur = current.get(k, {"queries": 0, "hits": 0})
-        prev = previous.get(k, {"queries": 0, "hits": 0})
-        delta[k] = {
-            "queries": cur["queries"] - prev["queries"],
-            "hits": cur["hits"] - prev["hits"]
-        }
-    return delta
-
-
-def print_stats(data, title):
-    if not data:
-        print(f"\n{title}: 无数据")
-        return
-    total_q = total_h = 0
-    print(f"\n{title}:")
-    for engine in sorted(
-        data.keys(),
-        key=lambda x: (0, int(x)) if x.isdigit() else (1, x),
-    ):
-        q = data[engine]["queries"]
-        h = data[engine]["hits"]
-        rate = (h / q * 100) if q else 0
-        engine_name = f"Engine{engine}" if engine.isdigit() else engine
-        print(f"  {engine_name}: queries={q}, hits={h}, hit_rate={rate:.2f}%")
-        total_q += q
-        total_h += h
-    overall = (total_h / total_q * 100) if total_q else 0
-    print(f"  Total: queries={total_q}, hits={total_h}, hit_rate={overall:.2f}%")
-
-
-def merge_and_print(prefix, external, title_prefix=""):
-    """
-    端到端命中率计算：
-        实际总查询次数 = prefix_hits + external_queries
-        总命中次数 = prefix_hits + external_hits
-        端到端命中率 = 总命中次数 / 实际总查询次数
-
-    多 DP 场景下 prefix_queries_total 可能重复计数，因此不能直接作为分母。
-    """
-    engines = set(prefix.keys()) | set(external.keys())
-    if not engines:
-        print(f"\n{title_prefix}========== End-to-End Combined Cache ==========\n无数据")
-        return
-
-    print(f"\n{title_prefix}========== End-to-End Combined Cache ==========")
-    print("# 计算公式: (prefix_hits + external_hits) / (prefix_hits + external_queries)")
-    total_queries = 0
-    total_hits = 0
-    for engine in sorted(
-        engines,
-        key=lambda x: (0, int(x)) if x.isdigit() else (1, x),
-    ):
-        p_q = prefix.get(engine, {}).get("queries", 0)
-        p_h = prefix.get(engine, {}).get("hits", 0)
-        e_q = external.get(engine, {}).get("queries", 0)
-        e_h = external.get(engine, {}).get("hits", 0)
-        actual_queries = p_h + e_q
-        combined_hits = p_h + e_h
-        rate = (combined_hits / actual_queries * 100) if actual_queries else 0
-        engine_name = f"Engine{engine}" if engine.isdigit() else engine
-        print(
-            f"  {engine_name}: prefix_queries={p_q}, prefix_hits={p_h}, "
-            f"external_queries={e_q}, actual_queries={actual_queries}, "
-            f"total_hits={combined_hits}, hit_rate={rate:.2f}%"
-        )
-        total_queries += actual_queries
-        total_hits += combined_hits
-    overall = (total_hits / total_queries * 100) if total_queries else 0
-    print(f"  Total: actual_queries={total_queries}, total_hits={total_hits}, hit_rate={overall:.2f}%")
-
-
 def parse_duration(value):
     """Parse durations such as 500ms, 5s, 1.5m, or 1h."""
     match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*(ms|s|m|h)?\s*", str(value).lower())
@@ -1204,6 +1097,276 @@ def format_duration(seconds):
     if seconds % 3600 == 0:
         return f"{seconds / 3600:g}h"
     return f"{seconds:g}s"
+
+
+DASHBOARD_COLUMN_HEADERS = {
+    "engine": {"watch": "Engine", "session": "Engine"},
+    "npu_devices": {"watch": "NPU Devices", "session": "NPU Devices"},
+    "prompt_tokens": {"watch": "Prompt Tokens T/W", "session": "Prompt Tokens"},
+    "prompt_count": {"watch": "Prompt Count T/W", "session": "Prompt Count"},
+    "avg_prompt": {"watch": "Avg Prompt T/W", "session": "Avg Prompt"},
+    "valid_tokens": {"watch": "Valid Tokens T/W", "session": "Valid Tokens"},
+    "prefix_hit": {"watch": "Prefix Hit T/W", "session": "Prefix Hit"},
+    "external_hit": {"watch": "External Hit T/W", "session": "External Hit"},
+    "e2e_hit": {"watch": "E2E Hit T/W", "session": "E2E Hit"},
+    "npu_load": {
+        "watch": "NPU Load Now/Avg/Min/Max",
+        "session": "NPU Load Avg/Min/Max",
+    },
+}
+DEFAULT_DASHBOARD_COLUMNS = tuple(DASHBOARD_COLUMN_HEADERS)
+DEFAULT_SESSION_DASHBOARD_COLUMNS = DEFAULT_DASHBOARD_COLUMNS
+DASHBOARD_CONFIGURABLE_COLUMNS = tuple(
+    key for key in DASHBOARD_COLUMN_HEADERS if key != "engine"
+)
+DASHBOARD_CHART_KEYS = (
+    "e2e_hit",
+    "npu_load",
+    "token_flow",
+    "avg_prompt",
+)
+DEFAULT_DASHBOARD_CHARTS = DASHBOARD_CHART_KEYS
+DASHBOARD_METRICS_SOURCES = ("master", "agent")
+
+
+@dataclass(frozen=True)
+class DashboardView:
+    """Ordered set of visible terminal and HTML dashboard fields."""
+
+    columns: tuple = DEFAULT_DASHBOARD_COLUMNS
+    charts: tuple = DEFAULT_DASHBOARD_CHARTS
+
+
+DEFAULT_DASHBOARD_VIEW = DashboardView()
+
+
+@dataclass(frozen=True)
+class DashboardConfig:
+    """Optional dashboard settings loaded from JSON or a small YAML mapping."""
+
+    view: DashboardView = DEFAULT_DASHBOARD_VIEW
+    metrics_source: Optional[str] = None
+    window_seconds: Optional[float] = None
+    refresh_seconds: Optional[float] = None
+    report_dir: Optional[Path] = None
+    html_report: Optional[bool] = None
+
+
+def _parse_dashboard_toggle(value, name):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.strip().lower() in {"on", "off"}:
+        return value.strip().lower() == "on"
+    raise ValueError(f"{name} must be 'on' or 'off'")
+
+
+def _strip_yaml_comment(value):
+    quote = None
+    escaped = False
+    result = []
+    for character in value:
+        if quote:
+            result.append(character)
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == quote:
+                quote = None
+            continue
+        if character in {"'", '"'}:
+            quote = character
+            result.append(character)
+        elif character == "#":
+            break
+        else:
+            result.append(character)
+    return "".join(result).rstrip()
+
+
+def parse_simple_yaml_mapping(text):
+    """Parse the mapping-only YAML subset used by the dashboard config."""
+    root = {}
+    stack = [(-1, root)]
+    for line_number, raw_line in enumerate(text.splitlines(), start=1):
+        if "\t" in raw_line:
+            raise ValueError(f"YAML line {line_number}: tabs are not supported")
+        content = _strip_yaml_comment(raw_line)
+        if not content.strip():
+            continue
+        indent = len(content) - len(content.lstrip(" "))
+        item = content.strip()
+        if ":" not in item:
+            raise ValueError(f"YAML line {line_number}: expected key: value")
+        raw_key, raw_value = item.split(":", 1)
+        key = raw_key.strip()
+        value = raw_value.strip()
+        if not key:
+            raise ValueError(f"YAML line {line_number}: key cannot be empty")
+        while indent <= stack[-1][0]:
+            stack.pop()
+        parent = stack[-1][1]
+        if key in parent:
+            raise ValueError(f"YAML line {line_number}: duplicate key {key!r}")
+        if not value:
+            child = {}
+            parent[key] = child
+            stack.append((indent, child))
+            continue
+        if (value.startswith('"') and value.endswith('"')) or (
+            value.startswith("'") and value.endswith("'")
+        ):
+            value = value[1:-1]
+        parent[key] = value
+    return root
+
+
+def _parse_dashboard_section(value, valid_keys, name, default):
+    if value is None:
+        return tuple(default)
+    if not isinstance(value, dict):
+        raise ValueError(f"{name} must be an object")
+    unknown = set(value) - set(valid_keys)
+    if unknown:
+        raise ValueError(
+            f"unsupported {name}: {', '.join(sorted(str(key) for key in unknown))}"
+        )
+    enabled = []
+    for key, toggle in value.items():
+        if _parse_dashboard_toggle(toggle, f"{name}.{key}"):
+            enabled.append(key)
+    return tuple(enabled)
+
+
+def _parse_dashboard_columns(value):
+    """Parse optional columns while keeping Engine fixed as the first column."""
+    if isinstance(value, dict) and "engine" in value:
+        raise ValueError("columns.engine is fixed as the first column and cannot be configured")
+    columns = _parse_dashboard_section(
+        value,
+        DASHBOARD_CONFIGURABLE_COLUMNS,
+        "columns",
+        DASHBOARD_CONFIGURABLE_COLUMNS,
+    )
+    return ("engine", *columns)
+
+
+def parse_dashboard_config_data(config, base_dir=Path(".")):
+    """Parse display order/toggles and optional watch settings from a mapping."""
+    if not isinstance(config, dict):
+        raise ValueError("dashboard config must be an object")
+
+    column_keys = set(DASHBOARD_CONFIGURABLE_COLUMNS)
+    if config and set(config).issubset(column_keys):
+        view = DashboardView(
+            columns=("engine", *_parse_dashboard_section(
+                config,
+                DASHBOARD_CONFIGURABLE_COLUMNS,
+                "columns",
+                DASHBOARD_CONFIGURABLE_COLUMNS,
+            ))
+        )
+        return DashboardConfig(view=view)
+
+    if "engine" in config:
+        raise ValueError("engine is fixed as the first column and cannot be configured")
+
+    supported = {
+        "columns",
+        "charts",
+        "metrics_source",
+        "window",
+        "refresh",
+        "report_dir",
+        "html_report",
+    }
+    unknown = set(config) - supported
+    if unknown:
+        raise ValueError(
+            "unsupported dashboard config keys: "
+            + ", ".join(sorted(str(key) for key in unknown))
+        )
+
+    columns = _parse_dashboard_columns(config.get("columns"))
+    charts = _parse_dashboard_section(
+        config.get("charts"),
+        DASHBOARD_CHART_KEYS,
+        "charts",
+        DEFAULT_DASHBOARD_CHARTS,
+    )
+
+    metrics_source = config.get("metrics_source")
+    if metrics_source is not None:
+        if not isinstance(metrics_source, str):
+            raise ValueError("metrics_source must be 'master' or 'agent'")
+        metrics_source = metrics_source.strip().lower()
+        if metrics_source not in DASHBOARD_METRICS_SOURCES:
+            raise ValueError("metrics_source must be 'master' or 'agent'")
+
+    def config_duration(name):
+        raw_value = config.get(name)
+        if raw_value is None:
+            return None
+        try:
+            return parse_duration(raw_value)
+        except argparse.ArgumentTypeError as exc:
+            raise ValueError(f"{name}: {exc}") from exc
+
+    report_dir = config.get("report_dir")
+    if report_dir is not None:
+        if not isinstance(report_dir, str) or not report_dir.strip():
+            raise ValueError("report_dir must be a non-empty string")
+        report_dir = Path(report_dir)
+        if not report_dir.is_absolute():
+            report_dir = Path(base_dir) / report_dir
+
+    html_report = config.get("html_report")
+    if html_report is not None:
+        html_report = _parse_dashboard_toggle(html_report, "html_report")
+
+    return DashboardConfig(
+        view=DashboardView(columns=columns, charts=charts),
+        metrics_source=metrics_source,
+        window_seconds=config_duration("window"),
+        refresh_seconds=config_duration("refresh"),
+        report_dir=report_dir,
+        html_report=html_report,
+    )
+
+
+def parse_dashboard_config_file(config_file):
+    path = Path(config_file)
+    text = path.read_text(encoding="utf-8-sig")
+    if path.suffix.lower() == ".json" or text.lstrip().startswith("{"):
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"invalid JSON at line {exc.lineno}, column {exc.colno}: {exc.msg}"
+            ) from exc
+    else:
+        data = parse_simple_yaml_mapping(text)
+    return parse_dashboard_config_data(data, base_dir=path.parent)
+
+
+def active_dashboard_columns(view, show_npu, mode):
+    """Return configured columns with Engine fixed as the first column."""
+    if mode not in {"watch", "session"}:
+        raise ValueError(f"unsupported dashboard table mode: {mode}")
+    configured = (
+        DEFAULT_SESSION_DASHBOARD_COLUMNS
+        if view == DEFAULT_DASHBOARD_VIEW and mode == "session"
+        else view.columns
+    )
+    return (
+        "engine",
+        *(
+            key
+            for key in configured
+            if key != "engine"
+            and (key not in {"npu_devices", "npu_load"} or show_npu)
+        ),
+    )
 
 
 def counter_delta(current, previous):
@@ -1393,6 +1556,98 @@ def _format_load_summary(stats):
 
 
 
+def _watch_dashboard_cell(row, column):
+    total = row["total"]
+    window = row["window"]
+    if column == "engine":
+        return row["engine"]
+    if column == "npu_devices":
+        return _format_npu_cards(row["npu_cards"])
+    if column == "prompt_tokens":
+        return _format_pair(total["prompt_tokens"], window["prompt_tokens"], _format_count)
+    if column == "prompt_count":
+        return _format_pair(total["prompt_count"], window["prompt_count"], _format_count)
+    if column == "avg_prompt":
+        return _format_pair(total["avg_prompt"], window["avg_prompt"], _format_average)
+    if column == "valid_tokens":
+        return _format_pair(total["valid_tokens"], window["valid_tokens"], _format_count)
+    if column == "prefix_hit":
+        return _format_pair(total["prefix_hits"], window["prefix_hits"], _format_count)
+    if column == "external_hit":
+        return _format_pair(total["external_hits"], window["external_hits"], _format_count)
+    if column == "e2e_hit":
+        return _format_pair(row["total_rate"], row["window_rate"], _format_rate)
+    if column == "npu_load":
+        return _format_load_stats(
+            row["npu_load_now"],
+            row["npu_load_avg"],
+            row["npu_load_min"],
+            row["npu_load_max"],
+        )
+    raise ValueError(f"unsupported dashboard column: {column}")
+
+
+def _session_dashboard_cell(row, column, npu_session_stats):
+    session = row["window"]
+    if column == "engine":
+        return row["engine"]
+    if column == "npu_devices":
+        return _format_npu_cards(row["npu_cards"])
+    if column == "prompt_tokens":
+        return _format_count(session["prompt_tokens"])
+    if column == "prompt_count":
+        return _format_count(session["prompt_count"])
+    if column == "avg_prompt":
+        return _format_average(session["avg_prompt"])
+    if column == "valid_tokens":
+        return _format_count(session["valid_tokens"])
+    if column == "prefix_hit":
+        return _format_count(session["prefix_hits"])
+    if column == "external_hit":
+        return _format_count(session["external_hits"])
+    if column == "e2e_hit":
+        return _format_rate(row["window_rate"])
+    if column == "npu_load":
+        return _format_load_summary(npu_session_stats.get(row["engine"]))
+    raise ValueError(f"unsupported dashboard column: {column}")
+
+
+def _render_dashboard_table(headers, table_rows, columns):
+    widths = [len(header) for header in headers]
+    for row in table_rows:
+        for index, cell in enumerate(row):
+            widths[index] = max(widths[index], len(cell))
+    if "engine" in columns:
+        engine_index = columns.index("engine")
+        widths[engine_index] = min(widths[engine_index], 38)
+
+    def fit(cell, width):
+        if len(cell) <= width:
+            return cell.ljust(width)
+        return (cell[: width - 3] + "...") if width > 3 else cell[:width]
+
+    border = "+" + "+".join("-" * (width + 2) for width in widths) + "+"
+    lines = [
+        border,
+        "|" + "|".join(
+            f" {fit(cell, widths[index])} "
+            for index, cell in enumerate(headers)
+        ) + "|",
+        border,
+    ]
+    for index, row in enumerate(table_rows):
+        if index == len(table_rows) - 1:
+            lines.append(border)
+        lines.append(
+            "|" + "|".join(
+                f" {fit(cell, widths[column])} "
+                for column, cell in enumerate(row)
+            ) + "|"
+        )
+    lines.append(border)
+    return lines
+
+
 def render_dashboard(
     current,
     baseline,
@@ -1402,63 +1657,21 @@ def render_dashboard(
     error=None,
     recording_path=None,
     npu_master_status=None,
+    view=DEFAULT_DASHBOARD_VIEW,
 ):
     """Render an npu-smi-like, dependency-free terminal table."""
+    view = view or DEFAULT_DASHBOARD_VIEW
     dashboard_rows = build_dashboard_rows(current, baseline)
     show_npu = any(row["npu_load_enabled"] for row in dashboard_rows)
-    headers = ["Engine"]
-    if show_npu:
-        headers.append("NPU Devices")
-    headers.extend([
-        "Prompt Tokens T/W",
-        "Prompt Count T/W",
-        "Avg Prompt T/W",
-        "Valid Tokens T/W",
-        "Prefix Hit T/W",
-        "External Hit T/W",
-        "E2E Hit T/W",
-    ])
-    if show_npu:
-        headers.append("NPU Load Now/Avg/Min/Max")
-    table_rows = []
-    for row in dashboard_rows:
-        total = row["total"]
-        window = row["window"]
-        values = [row["engine"]]
-        if show_npu:
-            values.append(_format_npu_cards(row["npu_cards"]))
-        values.extend([
-            _format_pair(
-                total["prompt_tokens"], window["prompt_tokens"], _format_count
-            ),
-            _format_pair(total["prompt_count"], window["prompt_count"], _format_count),
-            _format_pair(total["avg_prompt"], window["avg_prompt"], _format_average),
-            _format_pair(total["valid_tokens"], window["valid_tokens"], _format_count),
-            _format_pair(total["prefix_hits"], window["prefix_hits"], _format_count),
-            _format_pair(total["external_hits"], window["external_hits"], _format_count),
-            _format_pair(row["total_rate"], row["window_rate"], _format_rate),
-        ])
-        if show_npu:
-            values.append(_format_load_stats(
-                row["npu_load_now"],
-                row["npu_load_avg"],
-                row["npu_load_min"],
-                row["npu_load_max"],
-            ))
-        table_rows.append(values)
-    widths = [len(header) for header in headers]
-    for row in table_rows:
-        for index, cell in enumerate(row):
-            widths[index] = max(widths[index], len(cell))
-    widths[0] = min(widths[0], 38)
+    columns = active_dashboard_columns(view, show_npu, "watch")
+    if not columns:
+        columns = ("engine",)
+    headers = [DASHBOARD_COLUMN_HEADERS[column]["watch"] for column in columns]
+    table_rows = [
+        [_watch_dashboard_cell(row, column) for column in columns]
+        for row in dashboard_rows
+    ]
 
-    def fit(cell, width):
-        if len(cell) <= width:
-            return cell.ljust(width)
-        return (cell[: width - 3] + "...") if width > 3 else cell[:width]
-
-    border = "+" + "+".join("-" * (width + 2) for width in widths) + "+"
-    separator = border
     lines = [
         "Happy Infer - End-to-End Prefix Cache Monitor",
         (
@@ -1474,24 +1687,13 @@ def render_dashboard(
         lines.append("Status: warming up the configured window")
     if error:
         lines.append(f"Warning: {error}")
+    lines.append("T/W = cumulative total / configured time window; -- = rate unavailable")
+    lines.extend(_render_dashboard_table(headers, table_rows, columns))
     lines.extend([
-        "T/W = cumulative total / configured time window; -- = rate unavailable",
-        border,
-        "|" + "|".join(f" {fit(cell, widths[i])} " for i, cell in enumerate(headers)) + "|",
-        border,
-    ])
-    for index, row in enumerate(table_rows):
-        if index == len(table_rows) - 1:
-            lines.append(separator)
-        lines.append(
-            "|" + "|".join(f" {fit(cell, widths[i])} " for i, cell in enumerate(row)) + "|"
-        )
-    lines.extend([
-        border,
         "Prompt = vllm:request_prompt_tokens_sum/count; Avg Prompt = Tokens / Count.",
         "N/A means the endpoint metric cannot be attributed safely to an Engine.",
     ])
-    if show_npu:
+    if show_npu and "npu_load" in columns:
         lines.append(
             "NPU Load Now/Avg/Min/Max = AICore(%) current and rolling-window stats."
         )
@@ -1593,68 +1795,31 @@ def render_session_summary(
     last_snapshot,
     duration_seconds,
     npu_session_stats=None,
+    view=DEFAULT_DASHBOARD_VIEW,
 ):
-    """Render counter deltas plus AICore avg/min/max observed in the session."""
+    """Render session deltas plus AICore summary using the configured fields."""
+    view = view or DEFAULT_DASHBOARD_VIEW
     session_rows = _session_dashboard_rows(first_snapshot, last_snapshot)
     npu_session_stats = npu_session_stats or {}
     show_npu = any(row["npu_load_enabled"] for row in session_rows)
-    headers = ["Engine"]
-    if show_npu:
-        headers.extend(["NPU Devices", "NPU Load Avg/Min/Max"])
-    headers.extend([
-        "Prompt Tokens",
-        "Prompt Count",
-        "Avg Prompt",
-        "Valid Tokens",
-        "Prefix Hit",
-        "External Hit",
-        "E2E Hit",
-    ])
-    table_rows = []
-    for row in session_rows:
-        session = row["window"]
-        values = [row["engine"]]
-        if show_npu:
-            values.extend([
-                _format_npu_cards(row["npu_cards"]),
-                _format_load_summary(npu_session_stats.get(row["engine"])),
-            ])
-        values.extend([
-            _format_count(session["prompt_tokens"]),
-            _format_count(session["prompt_count"]),
-            _format_average(session["avg_prompt"]),
-            _format_count(session["valid_tokens"]),
-            _format_count(session["prefix_hits"]),
-            _format_count(session["external_hits"]),
-            _format_rate(row["window_rate"]),
-        ])
-        table_rows.append(values)
-    widths = [len(header) for header in headers]
-    for row in table_rows:
-        for index, cell in enumerate(row):
-            widths[index] = max(widths[index], len(cell))
+    columns = active_dashboard_columns(view, show_npu, "session")
+    if not columns:
+        columns = ("engine",)
+    headers = [DASHBOARD_COLUMN_HEADERS[column]["session"] for column in columns]
+    table_rows = [
+        [
+            _session_dashboard_cell(row, column, npu_session_stats)
+            for column in columns
+        ]
+        for row in session_rows
+    ]
 
-    border = "+" + "+".join("-" * (width + 2) for width in widths) + "+"
     lines = [
         "Happy Infer - Watch Session Summary",
         f"Observed duration: {format_duration(duration_seconds)}",
-        border,
-        "|" + "|".join(
-            f" {cell.ljust(widths[index])} "
-            for index, cell in enumerate(headers)
-        ) + "|",
-        border,
     ]
-    for index, row in enumerate(table_rows):
-        if index == len(table_rows) - 1:
-            lines.append(border)
-        lines.append(
-            "|" + "|".join(
-                f" {cell.ljust(widths[column])} "
-                for column, cell in enumerate(row)
-            ) + "|"
-        )
-    lines.extend([border, "Values cover the interval from the first to the last sample."])
+    lines.extend(_render_dashboard_table(headers, table_rows, columns))
+    lines.append("Values cover the interval from the first to the last sample.")
     return "\n".join(lines)
 
 
@@ -1851,8 +2016,10 @@ def render_html_report(
     started_at,
     ended_at,
     jsonl_name,
+    view=DEFAULT_DASHBOARD_VIEW,
 ):
     """Build a self-contained offline HTML report from recorded watch samples."""
+    view = view or DEFAULT_DASHBOARD_VIEW
     session_rows = _session_dashboard_rows(first_snapshot, last_snapshot)
     session_total = session_rows[-1]
     session_values = session_total["window"]
@@ -1865,6 +2032,9 @@ def render_html_report(
         for sample in samples
         for row in sample["rows"]
     )
+    columns = active_dashboard_columns(view, show_npu, "session")
+    if not columns:
+        columns = ("engine",)
     hit_series = [
         {
             "label": engine,
@@ -1930,64 +2100,120 @@ def render_html_report(
             "field": "external_hits",
         },
     ]
-    chart_list = [
-        _svg_chart(
+    charts_by_key = {
+        "e2e_hit": _svg_chart(
             samples,
             "Window E2E hit rate",
             "Each point is one refresh sample; lines split when data is unavailable.",
             hit_series,
             unit="%",
-        )
-    ]
-    if show_npu:
-        chart_list.append(
-            _svg_chart(
-                samples,
-                "NPU AI Core compute load",
-                "Logical-device AICore(%), averaged across the devices assigned to each Engine.",
-                npu_series,
-                unit="%",
-            )
-        )
-    chart_list.extend([
-        _svg_chart(
+        ),
+        "token_flow": _svg_chart(
             samples,
             "TOTAL token flow per window",
             "Prompt volume, effective cache lookups, and the two cache hit layers.",
             token_series,
         ),
-        _svg_chart(
+        "avg_prompt": _svg_chart(
             samples,
             "Average prompt length per window",
             "Prompt Tokens / Prompt Count for each Engine and the aggregate.",
             average_series,
         ),
-    ])
-    charts = "".join(chart_list)
+    }
+    if show_npu:
+        charts_by_key["npu_load"] = _svg_chart(
+            samples,
+            "NPU AI Core compute load",
+            "Logical-device AICore(%), averaged across the devices assigned to each Engine.",
+            npu_series,
+            unit="%",
+        )
+    charts = "".join(
+        charts_by_key[key]
+        for key in view.charts
+        if key in charts_by_key
+    )
+    chart_section = (
+        '<div class="section-label">01 &middot; Process trace</div>' + charts
+        if charts
+        else ""
+    )
 
+    summary_headers = "".join(
+        "<th>" + html.escape(DASHBOARD_COLUMN_HEADERS[column]["session"]) + "</th>"
+        for column in columns
+    )
     summary_rows = []
     for row in session_rows:
-        values = row["window"]
-        cells = [row["engine"]]
-        if show_npu:
-            cells.extend([
-                _format_npu_cards(row["npu_cards"]),
-                _format_load_summary(session_npu_stats.get(row["engine"])),
-            ])
-        cells.extend([
-            _format_count(values["prompt_tokens"]),
-            _format_count(values["prompt_count"]),
-            _format_average(values["avg_prompt"]),
-            _format_count(values["valid_tokens"]),
-            _format_count(values["prefix_hits"]),
-            _format_count(values["external_hits"]),
-            _format_rate(row["window_rate"]),
-        ])
+        cells = [
+            _session_dashboard_cell(row, column, session_npu_stats)
+            for column in columns
+        ]
         summary_rows.append(
             "<tr>"
             + "".join(f"<td>{html.escape(cell)}</td>" for cell in cells)
             + "</tr>"
         )
+
+    kpi_values = {
+        "e2e_hit": (
+            "Session E2E hit",
+            _format_rate(session_total["window_rate"]),
+            " primary",
+        ),
+        "npu_load": (
+            "NPU load avg/min/max",
+            _format_load_summary(session_npu_stats.get("TOTAL")),
+            "",
+        ),
+        "prompt_tokens": (
+            "Prompt tokens",
+            _format_count(session_values["prompt_tokens"]),
+            "",
+        ),
+        "prompt_count": (
+            "Prompt count",
+            _format_count(session_values["prompt_count"]),
+            "",
+        ),
+        "avg_prompt": (
+            "Average prompt",
+            _format_average(session_values["avg_prompt"]),
+            "",
+        ),
+        "valid_tokens": (
+            "Valid tokens",
+            _format_count(session_values["valid_tokens"]),
+            "",
+        ),
+        "prefix_hit": (
+            "Prefix hit",
+            _format_count(session_values["prefix_hits"]),
+            "",
+        ),
+        "external_hit": (
+            "External hit",
+            _format_count(session_values["external_hits"]),
+            "",
+        ),
+    }
+    kpi_cards = []
+    for column in columns:
+        if column == "npu_load" and not show_npu:
+            continue
+        value = kpi_values.get(column)
+        if value is None:
+            continue
+        label, display, style = value
+        kpi_cards.append(
+            f'<div class="kpi{style}"><span class="label">{html.escape(label)}</span>'
+            f'<span class="value">{html.escape(display)}</span></div>'
+        )
+    kpi_cards.append(
+        '<div class="kpi"><span class="label">Samples / duration</span>'
+        f'<span class="value">{len(samples)} / {html.escape(format_duration(elapsed))}</span></div>'
+    )
 
     final_total_rate = session_rows[-1]["total_rate"]
     endpoint_text = ", ".join(format_endpoint(*endpoint) for endpoint in endpoints)
@@ -2000,6 +2226,10 @@ def render_html_report(
             "refresh_seconds": refresh_seconds,
             "endpoints": [format_endpoint(*endpoint) for endpoint in endpoints],
             "raw_samples_file": jsonl_name,
+            "view": {
+                "columns": list(view.columns),
+                "charts": list(view.charts),
+            },
         },
         "samples": samples,
     }
@@ -2116,21 +2346,15 @@ footer { margin-top: 28px; padding-top: 16px; border-top: 1px solid var(--line);
   </section>
 
   <section class="kpi-grid" aria-label="Session summary">
-    <div class="kpi primary"><span class="label">Session E2E hit</span><span class="value">__SESSION_RATE__</span></div>
-    __NPU_KPI__
-    <div class="kpi"><span class="label">Valid tokens</span><span class="value">__VALID_TOKENS__</span></div>
-    <div class="kpi"><span class="label">Average prompt</span><span class="value">__AVG_PROMPT__</span></div>
-    <div class="kpi"><span class="label">Prompt count</span><span class="value">__PROMPT_COUNT__</span></div>
-    <div class="kpi"><span class="label">Samples / duration</span><span class="value">__SAMPLES__ / __DURATION__</span></div>
+    __KPI_CARDS__
   </section>
 
-  <div class="section-label">01 &middot; Process trace</div>
-  __CHARTS__
+  __CHART_SECTION__
 
   <div class="section-label">02 &middot; Session delta summary</div>
   <div class="table-shell">
     <table>
-      <thead><tr><th>Engine</th>__NPU_HEADERS__<th>Prompt Tokens</th><th>Prompt Count</th><th>Avg Prompt</th><th>Valid Tokens</th><th>Prefix Hit</th><th>External Hit</th><th>E2E Hit</th></tr></thead>
+      <thead><tr>__SUMMARY_HEADERS__</tr></thead>
       <tbody>__SUMMARY_ROWS__</tbody>
     </table>
   </div>
@@ -2158,23 +2382,9 @@ footer { margin-top: 28px; padding-top: 16px; border-top: 1px solid var(--line);
         "__WINDOW__": html.escape(format_duration(window_seconds)),
         "__REFRESH__": html.escape(format_duration(refresh_seconds)),
         "__ENDPOINTS__": html.escape(endpoint_text),
-        "__SESSION_RATE__": html.escape(_format_rate(session_total["window_rate"])),
-        "__NPU_KPI__": (
-            '<div class="kpi"><span class="label">NPU load avg/min/max</span>'
-            f'<span class="value">{html.escape(_format_load_summary(session_npu_stats.get("TOTAL")))}</span></div>'
-            if show_npu
-            else ""
-        ),
-        "__NPU_HEADERS__": (
-            "<th>NPU Devices</th><th>NPU Load Avg/Min/Max</th>"
-            if show_npu else ""
-        ),
-        "__VALID_TOKENS__": html.escape(_format_count(session_values["valid_tokens"])),
-        "__AVG_PROMPT__": html.escape(_format_average(session_values["avg_prompt"])),
-        "__PROMPT_COUNT__": html.escape(_format_count(session_values["prompt_count"])),
-        "__SAMPLES__": str(len(samples)),
-        "__DURATION__": html.escape(format_duration(elapsed)),
-        "__CHARTS__": charts,
+        "__KPI_CARDS__": "".join(kpi_cards),
+        "__CHART_SECTION__": chart_section,
+        "__SUMMARY_HEADERS__": summary_headers,
         "__SUMMARY_ROWS__": "".join(summary_rows),
         "__REPORT_JSON__": embedded_json,
         "__FINAL_TOTAL_RATE__": html.escape(_format_rate(final_total_rate)),
@@ -2186,24 +2396,38 @@ footer { margin-top: 28px; padding-top: 16px; border-top: 1px solid var(--line);
 
 
 class WatchReportRecorder:
-    """Append successful watch samples and produce the final HTML report."""
+    """Keep watch-session samples and optionally write JSONL/HTML artifacts."""
 
-    def __init__(self, report_dir, endpoints, window_seconds, refresh_seconds):
+    def __init__(
+        self,
+        report_dir,
+        endpoints,
+        window_seconds,
+        refresh_seconds,
+        view=DEFAULT_DASHBOARD_VIEW,
+        html_report=False,
+    ):
+        self.html_report = bool(html_report)
         self.report_dir = Path(report_dir)
         self.endpoints = list(endpoints)
         self.window_seconds = window_seconds
         self.refresh_seconds = refresh_seconds
+        self.view = view or DEFAULT_DASHBOARD_VIEW
         self.started_at = datetime.now().astimezone()
         self.started_monotonic = time.monotonic()
-        stamp = self.started_at.strftime("%Y%m%d-%H%M%S")
-        basename = f"happy-infer-hit-rate-{stamp}-{os.getpid()}"
-        self.jsonl_path = self.report_dir / f"{basename}.jsonl"
-        self.html_path = self.report_dir / f"{basename}.html"
         self.samples = []
         self.first_snapshot = None
         self.last_snapshot = None
-        self.report_dir.mkdir(parents=True, exist_ok=True)
-        self.jsonl_path.write_text("", encoding="utf-8")
+        self.jsonl_path = None
+        self.html_path = None
+
+        if self.html_report:
+            stamp = self.started_at.strftime("%Y%m%d-%H%M%S")
+            basename = f"happy-infer-hit-rate-{stamp}-{os.getpid()}"
+            self.jsonl_path = self.report_dir / f"{basename}.jsonl"
+            self.html_path = self.report_dir / f"{basename}.html"
+            self.report_dir.mkdir(parents=True, exist_ok=True)
+            self.jsonl_path.write_text("", encoding="utf-8")
 
     def record(self, snapshot, baseline, sampled_at, sample_span):
         captured_at = datetime.now().astimezone()
@@ -2214,17 +2438,18 @@ class WatchReportRecorder:
             max(0.0, sampled_at - self.started_monotonic),
             sample_span,
         )
-        with self.jsonl_path.open("a", encoding="utf-8", newline="\n") as file:
-            file.write(
-                json.dumps(sample, ensure_ascii=False, separators=(",", ":")) + "\n"
-            )
+        if self.html_report:
+            with self.jsonl_path.open("a", encoding="utf-8", newline="\n") as file:
+                file.write(
+                    json.dumps(sample, ensure_ascii=False, separators=(",", ":")) + "\n"
+                )
         if self.first_snapshot is None:
             self.first_snapshot = snapshot
         self.last_snapshot = snapshot
         self.samples.append(sample)
 
     def finish(self):
-        if not self.samples:
+        if not self.html_report or not self.samples:
             return None
         ended_at = datetime.now().astimezone()
         report = render_html_report(
@@ -2237,9 +2462,12 @@ class WatchReportRecorder:
             self.started_at,
             ended_at,
             self.jsonl_path.name,
+            view=self.view,
         )
         self.html_path.write_text(report, encoding="utf-8")
         return self.html_path
+
+
 def select_window_baseline(history, now, window_seconds):
     """Keep the sampled baseline closest to the requested window boundary."""
     target = now - window_seconds
@@ -2267,7 +2495,16 @@ def run_watch(
     npu_master_stale_after=15.0,
     npu_master_token=None,
     npu_master_verify_source_ip=False,
+    metrics_source="master",
+    view=DEFAULT_DASHBOARD_VIEW,
+    html_report=False,
 ):
+    if metrics_source not in DASHBOARD_METRICS_SOURCES:
+        raise ValueError("metrics_source must be 'master' or 'agent'")
+    if metrics_source == "agent" and not npu_master:
+        raise ValueError("metrics_source='agent' requires --npu-master")
+    view = view or DEFAULT_DASHBOARD_VIEW
+
     history = deque()
     npu_history = deque()
     last_snapshot = None
@@ -2298,10 +2535,20 @@ def run_watch(
             endpoints,
             window_seconds,
             refresh_seconds,
+            view=view,
+            html_report=html_report,
         )
         recording_active = True
     except OSError as exc:
-        recorder = None
+        # Disk output is optional; keep the in-memory session summary available.
+        recorder = WatchReportRecorder(
+            report_dir,
+            endpoints,
+            window_seconds,
+            refresh_seconds,
+            view=view,
+            html_report=False,
+        )
         recording_active = False
         report_error = f"cannot initialize report recording: {exc}"
 
@@ -2316,7 +2563,7 @@ def run_watch(
             error = None
             npu_error = None
             try:
-                if npu_master:
+                if metrics_source == "agent":
                     last_master_snapshot = fetch_distributed_npu_snapshot(
                         master_api,
                         window_seconds,
@@ -2332,6 +2579,19 @@ def run_watch(
                     )
                 else:
                     snapshot = collect_metrics_snapshot(endpoints, quiet=True)
+                    if npu_master:
+                        try:
+                            last_master_snapshot = fetch_distributed_npu_snapshot(
+                                master_api,
+                                window_seconds,
+                            )
+                            npu_error = merge_distributed_npu_snapshot(
+                                snapshot,
+                                last_master_snapshot,
+                                endpoints,
+                            )
+                        except MetricsFetchError as exc:
+                            npu_error = str(exc)
                 sampled_at = time.monotonic()
                 snapshot.npu_load_enabled = npu_load or npu_master
                 if npu_load:
@@ -2383,7 +2643,7 @@ def run_watch(
                 last_snapshot = snapshot
                 last_baseline = baseline
                 last_span = sampled_at - baseline_at
-                if recording_active:
+                if recorder:
                     try:
                         recorder.record(
                             snapshot,
@@ -2392,8 +2652,15 @@ def run_watch(
                             last_span,
                         )
                     except OSError as exc:
+                        recorder.html_report = False
                         recording_active = False
                         report_error = f"sample recording stopped: {exc}"
+                        recorder.record(
+                            snapshot,
+                            baseline,
+                            sampled_at,
+                            last_span,
+                        )
             except MetricsFetchError as exc:
                 error = str(exc)
 
@@ -2405,7 +2672,8 @@ def run_watch(
                     f"Distributed Master: {master_api}  "
                     f"Nodes: {last_master_snapshot['active_nodes']}/"
                     f"{last_master_snapshot['expected_nodes']}  "
-                    f"State: {last_master_snapshot['cluster_state'].upper()}"
+                    f"State: {last_master_snapshot['cluster_state'].upper()}  "
+                    f"Metrics: {metrics_source.upper()}"
                 )
             if last_snapshot is None:
                 frame = (
@@ -2422,9 +2690,12 @@ def run_watch(
                     refresh_seconds,
                     error=display_error,
                     recording_path=(
-                        recorder.jsonl_path if recorder and recording_active else None
+                        recorder.jsonl_path
+                        if recorder and recorder.html_report and recording_active
+                        else None
                     ),
                     npu_master_status=master_status,
+                    view=view,
                 )
 
             if interactive:
@@ -2452,8 +2723,14 @@ def run_watch(
                 recorder.last_snapshot,
                 duration,
                 summarize_report_npu_loads(recorder.samples),
+                view=view,
             )
         )
+        if not recorder.html_report:
+            if report_error:
+                print(f"HTML report unavailable: {report_error}", file=sys.stderr)
+            print("HTML report disabled; use --html-report to write HTML/JSONL artifacts.")
+            return None
         try:
             html_path = recorder.finish()
         except OSError as exc:
@@ -2466,12 +2743,14 @@ def run_watch(
 
     if report_error:
         print(f"No HTML report generated: {report_error}", file=sys.stderr)
+    elif not html_report:
+        print("No successful samples; no session summary generated.", file=sys.stderr)
     else:
         print("No successful samples; no HTML report generated.", file=sys.stderr)
     return None
 
 def build_parser():
-    parser = argparse.ArgumentParser(description="vLLM Prefix Cache 命中率统计（支持增量模式）")
+    parser = argparse.ArgumentParser(description="vLLM Prefix Cache 实时命中率看板")
     parser.add_argument('-H', '--host', default='localhost', help='vLLM 服务地址，默认 localhost')
     parser.add_argument('-p', '--port', type=int, default=8000, help='vLLM 服务端口，默认 8000')
     parser.add_argument(
@@ -2490,34 +2769,56 @@ def build_parser():
         metavar='FILE',
         help='读取 JSON 中的 IP/Port，或从 Proxy 启动命令解析 P 实例',
     )
-    parser.add_argument('--inc', '--incremental', dest='incremental', action='store_true', help='增量模式：与上次运行结果做差，计算本次 benchmark 的命中率')
-    parser.add_argument('-c', '--cache-file', default='.vllm_metrics_cache.json', help='增量模式下缓存文件路径，默认 .vllm_metrics_cache.json')
-    parser.add_argument('--reset', '--reset-cache', dest='reset_cache', action='store_true', help='重置缓存（仅增量模式有效）')
     parser.add_argument(
         "--watch",
         action="store_true",
-        help="终端可视化监控模式，持续刷新累计值和时间窗口值",
+        default=True,
+        help="terminal dashboard mode (enabled by default; retained for command compatibility)",
+    )
+    parser.add_argument(
+        "--dashboard-config",
+        type=Path,
+        metavar="FILE",
+        help=(
+            "JSON/YAML dashboard config: display columns, charts, window, "
+            "refresh, report dir, metrics source, and HTML output"
+        ),
     )
     parser.add_argument(
         "--window",
         type=parse_duration,
-        default=10.0,
+        default=None,
         metavar="DURATION",
         help="命中率时间窗口，支持 500ms/5s/1m，默认 10s",
     )
     parser.add_argument(
         "--refresh",
         type=parse_duration,
-        default=5.0,
+        default=None,
         metavar="DURATION",
         help="可视化刷新间隔，默认 5s",
     )
     parser.add_argument(
         "--report-dir",
         type=Path,
-        default=Path("hit_rate_reports"),
+        default=None,
         metavar="DIR",
-        help="watch 过程数据和 HTML 汇总报告目录，默认 hit_rate_reports",
+        help="directory for optional --html-report artifacts, default hit_rate_reports",
+    )
+    parser.add_argument(
+        "--html-report",
+        dest="html_report",
+        action="store_const",
+        const=True,
+        default=None,
+        help="write JSONL process data and an offline HTML report on Ctrl+C",
+    )
+    parser.add_argument(
+        "--no-html-report",
+        dest="html_report",
+        action="store_const",
+        const=False,
+        help="do not write JSONL/HTML artifacts, even if dashboard config enables them",
     )
     parser.add_argument(
         "--npu-load",
@@ -2527,7 +2828,16 @@ def build_parser():
     parser.add_argument(
         "--npu-master",
         action="store_true",
-        help="Start the distributed NPU Master and merge its data into --watch",
+        help="Start the distributed NPU Master and merge its data into the dashboard",
+    )
+    parser.add_argument(
+        "--metrics-source",
+        choices=DASHBOARD_METRICS_SOURCES,
+        default=None,
+        help=(
+            "cache metrics source with --npu-master: master (default, direct "
+            "endpoint polling) or agent (node Agent reports metrics)"
+        ),
     )
     parser.add_argument(
         "--npu-master-listen",
@@ -2579,8 +2889,43 @@ def build_parser():
 def main():
     parser = build_parser()
     args = parser.parse_args()
-    if not args.watch and (args.npu_load or args.engine_npu_map or args.npu_master):
-        parser.error("--npu-load/--engine-npu-map/--npu-master require --watch")
+    try:
+        dashboard_config = (
+            parse_dashboard_config_file(args.dashboard_config)
+            if args.dashboard_config
+            else DashboardConfig()
+        )
+    except (OSError, ValueError) as exc:
+        parser.error(f"dashboard config parse failed: {exc}")
+
+    window_seconds = (
+        args.window
+        if args.window is not None
+        else dashboard_config.window_seconds or 10.0
+    )
+    refresh_seconds = (
+        args.refresh
+        if args.refresh is not None
+        else dashboard_config.refresh_seconds or 5.0
+    )
+    report_dir = (
+        args.report_dir
+        if args.report_dir is not None
+        else dashboard_config.report_dir or Path("hit_rate_reports")
+    )
+    metrics_source = (
+        args.metrics_source
+        or dashboard_config.metrics_source
+        or "master"
+    )
+    html_report = (
+        args.html_report
+        if args.html_report is not None
+        else bool(dashboard_config.html_report)
+    )
+
+    if metrics_source == "agent" and not args.npu_master:
+        parser.error("metrics_source=agent requires --npu-master")
     if args.npu_master and not args.config_file:
         parser.error("--npu-master requires --config")
     if args.npu_master and (args.npu_load or args.engine_npu_map):
@@ -2604,10 +2949,8 @@ def main():
     npu_load_enabled = args.npu_load or bool(engine_npu_map)
     if args.config_file and args.endpoints:
         parser.error("--config 不能与 --endpoint 同时使用")
-    if args.watch and (args.incremental or args.reset_cache):
-        parser.error("--watch 不能与 --incremental/--reset 同时使用")
-    if args.watch and args.refresh > args.window:
-        parser.error("--refresh 不能大于 --window，否则无法计算该时间窗口")
+    if refresh_seconds > window_seconds:
+        parser.error("--refresh cannot be greater than --window")
 
     if args.config_file:
         try:
@@ -2620,74 +2963,28 @@ def main():
     if len(endpoints) != len(set(endpoints)):
         parser.error("发现重复的 metrics 端点")
 
-    if args.watch:
-        try:
-            run_watch(
-                endpoints,
-                args.window,
-                args.refresh,
-                args.report_dir,
-                npu_load=npu_load_enabled,
-                engine_npu_map=engine_npu_map,
-                npu_smi_bin=args.npu_smi_bin,
-                npu_master=args.npu_master,
-                npu_master_config=args.config_file,
-                npu_master_listen=args.npu_master_listen,
-                npu_master_port=args.npu_master_port,
-                npu_master_stale_after=args.npu_master_stale_after,
-                npu_master_token=args.npu_master_token,
-                npu_master_verify_source_ip=args.npu_master_verify_source_ip,
-            )
-        except (OSError, ValueError) as exc:
-            parser.exit(1, f"cannot start distributed NPU Master: {exc}\n")
-        return
-
     try:
-        curr_prefix, curr_external = collect_metrics(endpoints)
-    except MetricsFetchError as exc:
-        parser.exit(1, f"错误: {exc}\n")
-
-    if not args.incremental:
-        print_stats(curr_prefix, "========== Prefix Cache ==========")
-        print_stats(curr_external, "========== External Prefix Cache ==========")
-        merge_and_print(curr_prefix, curr_external)
-        return
-
-    # 增量模式
-    if args.reset_cache:
-        save_cache(curr_prefix, curr_external, args.cache_file)
-        print(f"缓存已重置，保存当前 metrics 到 {args.cache_file}", file=sys.stderr)
-        print("请再次运行脚本（不带 --reset）以计算第一次 benchmark 增量", file=sys.stderr)
-        print("\n当前累积值（作为初始基线）:")
-        print_stats(curr_prefix, "========== Prefix Cache ==========")
-        print_stats(curr_external, "========== External Prefix Cache ==========")
-        merge_and_print(curr_prefix, curr_external)
-        return
-
-    prev_prefix, prev_external = load_cache(args.cache_file)
-    if prev_prefix is None:
-        print("未找到缓存文件，将当前 metrics 保存为基线。下次运行将计算增量。", file=sys.stderr)
-        save_cache(curr_prefix, curr_external, args.cache_file)
-        print_stats(curr_prefix, "========== Prefix Cache ==========")
-        print_stats(curr_external, "========== External Prefix Cache ==========")
-        merge_and_print(curr_prefix, curr_external)
-        return
-
-    delta_prefix = compute_delta(curr_prefix, prev_prefix)
-    delta_external = compute_delta(curr_external, prev_external)
-
-    print("\n========== 本次 benchmark 增量统计 ==========")
-    print_stats(delta_prefix, "Prefix Cache (增量)")
-    print_stats(delta_external, "External Prefix Cache (增量)")
-    merge_and_print(delta_prefix, delta_external, title_prefix="(增量) ")
-
-    print("\n========== 累积值（自 vLLM 启动以来） ==========")
-    print_stats(curr_prefix, "Prefix Cache (累积)")
-    print_stats(curr_external, "External Prefix Cache (累积)")
-    merge_and_print(curr_prefix, curr_external, title_prefix="(累积) ")
-
-    save_cache(curr_prefix, curr_external, args.cache_file)
-    print(f"\n已更新缓存到 {args.cache_file}，下次运行将继续增量", file=sys.stderr)
+        run_watch(
+            endpoints,
+            window_seconds,
+            refresh_seconds,
+            report_dir,
+            npu_load=npu_load_enabled,
+            engine_npu_map=engine_npu_map,
+            npu_smi_bin=args.npu_smi_bin,
+            npu_master=args.npu_master,
+            npu_master_config=args.config_file,
+            npu_master_listen=args.npu_master_listen,
+            npu_master_port=args.npu_master_port,
+            npu_master_stale_after=args.npu_master_stale_after,
+            npu_master_token=args.npu_master_token,
+            npu_master_verify_source_ip=args.npu_master_verify_source_ip,
+            metrics_source=metrics_source,
+            view=dashboard_config.view,
+            html_report=html_report,
+        )
+    except (OSError, ValueError) as exc:
+        parser.exit(1, f"cannot start dashboard: {exc}\n")
 
 
 if __name__ == "__main__":

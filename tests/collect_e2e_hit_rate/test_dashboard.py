@@ -3,11 +3,13 @@ import socket
 import tempfile
 import unittest
 from collections import deque
+from pathlib import Path
 from unittest.mock import Mock, patch
 from datetime import datetime, timezone
 
 from collect_e2e_hit_rate.collect_e2e_hit_rate import (
     MetricsFetchError,
+    DashboardView,
     MetricsSnapshot,
     build_dashboard_rows,
     build_distributed_metrics_snapshot,
@@ -190,6 +192,40 @@ class TestDashboard(unittest.TestCase):
         self.assertIn("70.00% / 80.00%", output)
         self.assertIn("200 / 100", output)
 
+    def test_custom_view_controls_terminal_column_order(self):
+        baseline = self.snapshot(20, 80, 40, 10)
+        current = self.snapshot(50, 150, 90, 15)
+        view = DashboardView(
+            columns=("e2e_hit", "prompt_tokens"),
+            charts=("avg_prompt",),
+        )
+        output = render_dashboard(
+            current,
+            baseline,
+            5.0,
+            5.0,
+            5.0,
+            view=view,
+        )
+        header = next(line for line in output.splitlines() if line.startswith("| Engine"))
+        self.assertLess(header.index("Engine"), header.index("E2E Hit T/W"))
+        self.assertLess(header.index("E2E Hit T/W"), header.index("Prompt Tokens T/W"))
+        self.assertNotIn("Valid Tokens T/W", header)
+
+    def test_npu_only_view_falls_back_to_engine_when_npu_is_unavailable(self):
+        baseline = self.snapshot(20, 80, 40, 10)
+        current = self.snapshot(50, 150, 90, 15)
+        output = render_dashboard(
+            current,
+            baseline,
+            5.0,
+            5.0,
+            5.0,
+            view=DashboardView(columns=("npu_load",), charts=()),
+        )
+        header = next(line for line in output.splitlines() if line.startswith("| Engine"))
+        self.assertNotIn("NPU Load", header)
+
     def test_window_baseline_uses_closest_sample_before_boundary(self):
         history = deque([(0.0, "zero"), (5.0, "five"), (10.0, "ten")])
         timestamp, value = select_window_baseline(history, 12.0, 6.0)
@@ -221,6 +257,38 @@ class TestDashboard(unittest.TestCase):
         self.assertIn("Engine0", output)
         self.assertIn("80.00%", output)
         self.assertIn("Values cover the interval", output)
+
+    def test_default_watch_keeps_session_summary_in_memory(self):
+        snapshot = self.snapshot(50, 150, 90, 15)
+        with tempfile.TemporaryDirectory() as directory:
+            report_dir = Path(directory) / "artifacts"
+            with (
+                patch(
+                    "collect_e2e_hit_rate.collect_e2e_hit_rate."
+                    "collect_metrics_snapshot",
+                    return_value=snapshot,
+                ),
+                patch(
+                    "collect_e2e_hit_rate.collect_e2e_hit_rate.time.sleep",
+                    side_effect=KeyboardInterrupt,
+                ),
+                patch("builtins.print") as printed,
+            ):
+                run_watch(
+                    [("localhost", 8000)],
+                    window_seconds=10.0,
+                    refresh_seconds=5.0,
+                    report_dir=report_dir,
+                )
+
+            self.assertFalse(report_dir.exists())
+            self.assertTrue(
+                any(
+                    "HTML report disabled" in str(call.args[0])
+                    for call in printed.call_args_list
+                    if call.args
+                )
+            )
 
     def test_html_report_embeds_charts_summary_and_raw_process_data(self):
         first = MetricsSnapshot(
@@ -272,7 +340,42 @@ class TestDashboard(unittest.TestCase):
         self.assertIn('id="report-data"', report)
         self.assertIn("NPU AI Core compute load", report)
         self.assertIn("NPU Load Avg/Min/Max", report)
+        self.assertGreater(
+            report.index("<th>NPU Load Avg/Min/Max</th>"),
+            report.index("<th>E2E Hit</th>"),
+        )
         self.assertIn("50.0% / 20.0% / 80.0%", report)
+
+    def test_html_report_respects_custom_view_and_chart_toggles(self):
+        first = self.snapshot(20, 80, 40, 10)
+        last = self.snapshot(50, 150, 90, 15)
+        started = datetime(2026, 7, 28, 10, 0, tzinfo=timezone.utc)
+        samples = [
+            build_report_sample(first, first, started, 0.0, 0.0),
+            build_report_sample(last, first, started, 5.0, 5.0),
+        ]
+        view = DashboardView(
+            columns=("e2e_hit", "valid_tokens"),
+            charts=("avg_prompt",),
+        )
+        report = render_html_report(
+            samples,
+            first,
+            last,
+            [("localhost", 8000)],
+            5.0,
+            5.0,
+            started,
+            datetime(2026, 7, 28, 10, 0, 5, tzinfo=timezone.utc),
+            "session.jsonl",
+            view=view,
+        )
+        self.assertIn("Average prompt length per window", report)
+        self.assertNotIn("Window E2E hit rate", report)
+        self.assertNotIn("TOTAL token flow per window", report)
+        self.assertIn("<th>Engine</th><th>E2E Hit</th><th>Valid Tokens</th>", report)
+        self.assertNotIn("<th>Prompt Count</th>", report)
+
 class TestDistributedNpuDashboard(unittest.TestCase):
     @staticmethod
     def metrics_snapshot():
@@ -455,8 +558,51 @@ class TestDistributedNpuDashboard(unittest.TestCase):
                 refresh_seconds=5.0,
                 npu_master=True,
                 npu_master_config="start_proxy.sh",
+                metrics_source="agent",
             )
         direct_fetch.assert_not_called()
+
+    def test_distributed_watch_default_master_source_polls_metrics_directly(self):
+        recorder = Mock()
+        recorder.samples = []
+        with (
+            patch(
+                "collect_e2e_hit_rate.collect_e2e_hit_rate."
+                "start_distributed_npu_master_process",
+                return_value=(Mock(), "http://127.0.0.1:9108"),
+            ),
+            patch(
+                "collect_e2e_hit_rate.collect_e2e_hit_rate."
+                "fetch_distributed_npu_snapshot",
+                return_value=self.distributed_snapshot(),
+            ),
+            patch(
+                "collect_e2e_hit_rate.collect_e2e_hit_rate."
+                "collect_metrics_snapshot",
+                return_value=self.metrics_snapshot(),
+            ) as direct_fetch,
+            patch(
+                "collect_e2e_hit_rate.collect_e2e_hit_rate."
+                "WatchReportRecorder",
+                return_value=recorder,
+            ),
+            patch(
+                "collect_e2e_hit_rate.collect_e2e_hit_rate.time.sleep",
+                side_effect=KeyboardInterrupt,
+            ),
+            patch("builtins.print"),
+        ):
+            run_watch(
+                [("10.0.0.11", 8000), ("10.0.0.12", 8001)],
+                window_seconds=10.0,
+                refresh_seconds=5.0,
+                npu_master=True,
+                npu_master_config="start_proxy.sh",
+            )
+        direct_fetch.assert_called_once_with(
+            [("10.0.0.11", 8000), ("10.0.0.12", 8001)],
+            quiet=True,
+        )
 
     def test_distributed_loads_merge_into_dashboard_and_report_fields(self):
         current = self.metrics_snapshot()

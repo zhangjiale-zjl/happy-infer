@@ -5,6 +5,7 @@ import argparse
 import hmac
 import ipaddress
 import json
+import math
 import os
 import sys
 import threading
@@ -373,6 +374,216 @@ def _format_age(value):
     return f"{value / 60:.1f}m"
 
 
+def _prometheus_escape(value):
+    return str(value).replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
+
+
+def _prometheus_labels(**labels):
+    return "{" + ",".join(
+        f'{key}="{_prometheus_escape(value)}"'
+        for key, value in sorted(labels.items())
+    ) + "}"
+
+
+def _prometheus_number(value):
+    if value is None:
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(numeric):
+        return None
+    return f"{numeric:g}"
+
+
+def _append_prometheus_sample(lines, name, value, **labels):
+    numeric = _prometheus_number(value)
+    if numeric is not None:
+        lines.append(f"{name}{_prometheus_labels(**labels)} {numeric}")
+
+
+def _metric_engine_values(metrics):
+    if not isinstance(metrics, dict):
+        return []
+    metric_engines = metrics.get("metric_engines")
+    if isinstance(metric_engines, dict) and metric_engines:
+        return [
+            (str(engine), values)
+            for engine, values in sorted(metric_engines.items())
+            if isinstance(values, dict)
+        ]
+    return [("all", metrics)]
+
+
+def render_prometheus_metrics(snapshot):
+    """Render the latest Agent payload as Prometheus text exposition format."""
+    lines = [
+        "# HELP happy_infer_collector_samples_total Agent samples accepted or rejected by this Collector.",
+        "# TYPE happy_infer_collector_samples_total counter",
+        (
+            "happy_infer_collector_samples_total"
+            f'{{result="accepted"}} {int(snapshot["accepted_samples"])}'
+        ),
+        (
+            "happy_infer_collector_samples_total"
+            f'{{result="rejected"}} {int(snapshot["rejected_samples"])}'
+        ),
+        "# HELP happy_infer_cluster_expected_nodes Configured node count.",
+        "# TYPE happy_infer_cluster_expected_nodes gauge",
+        f'happy_infer_cluster_expected_nodes {int(snapshot["expected_nodes"])}',
+        "# HELP happy_infer_cluster_active_nodes Active Agent node count.",
+        "# TYPE happy_infer_cluster_active_nodes gauge",
+        f'happy_infer_cluster_active_nodes {int(snapshot["active_nodes"])}',
+        "# HELP happy_infer_cluster_up One when every expected Agent is active.",
+        "# TYPE happy_infer_cluster_up gauge",
+        (
+            "happy_infer_cluster_up "
+            f'{1 if snapshot["cluster_state"] == "ok" else 0}'
+        ),
+        "# HELP happy_infer_agent_up One when the latest Agent sample is healthy and fresh.",
+        "# TYPE happy_infer_agent_up gauge",
+        "# HELP happy_infer_agent_age_seconds Seconds since the latest Agent payload reached the Collector.",
+        "# TYPE happy_infer_agent_age_seconds gauge",
+        "# HELP happy_infer_engine_info Configured Engine identity.",
+        "# TYPE happy_infer_engine_info gauge",
+        "# HELP happy_infer_engine_npu_device_info NPU logical device assigned to an Engine.",
+        "# TYPE happy_infer_engine_npu_device_info gauge",
+        "# HELP happy_infer_npu_aicore_percent NPU AICore compute load by Engine and statistic.",
+        "# TYPE happy_infer_npu_aicore_percent gauge",
+        "# HELP happy_infer_npu_samples Samples used for the Engine NPU window statistics.",
+        "# TYPE happy_infer_npu_samples gauge",
+        "# HELP happy_infer_prefix_cache_queries_total Prefix-cache query counter reported by vLLM.",
+        "# TYPE happy_infer_prefix_cache_queries_total counter",
+        "# HELP happy_infer_prefix_cache_hits_total Prefix-cache hit counter reported by vLLM.",
+        "# TYPE happy_infer_prefix_cache_hits_total counter",
+        "# HELP happy_infer_external_prefix_cache_queries_total External prefix-cache query counter reported by vLLM.",
+        "# TYPE happy_infer_external_prefix_cache_queries_total counter",
+        "# HELP happy_infer_external_prefix_cache_hits_total External prefix-cache hit counter reported by vLLM.",
+        "# TYPE happy_infer_external_prefix_cache_hits_total counter",
+        "# HELP happy_infer_request_success_total Successful request counter reported by vLLM.",
+        "# TYPE happy_infer_request_success_total counter",
+        "# HELP happy_infer_request_prompt_tokens_total Prompt token counter reported by vLLM.",
+        "# TYPE happy_infer_request_prompt_tokens_total counter",
+        "# HELP happy_infer_request_prompt_count_total Prompt count counter reported by vLLM.",
+        "# TYPE happy_infer_request_prompt_count_total counter",
+        "# HELP happy_infer_e2e_prefix_cache_hit_ratio Cumulative end-to-end prefix-cache hit ratio.",
+        "# TYPE happy_infer_e2e_prefix_cache_hit_ratio gauge",
+    ]
+
+    for node in snapshot["nodes"]:
+        node_labels = {"node_ip": node["node_ip"]}
+        _append_prometheus_sample(
+            lines,
+            "happy_infer_agent_up",
+            1 if node["state"] == "ok" else 0,
+            **node_labels,
+        )
+        _append_prometheus_sample(
+            lines,
+            "happy_infer_agent_age_seconds",
+            node["age_seconds"],
+            **node_labels,
+        )
+
+    for row in snapshot["rows"]:
+        labels = {"node_ip": row["node_ip"], "engine": row["engine"]}
+        _append_prometheus_sample(lines, "happy_infer_engine_info", 1, **labels)
+        for device in row["npu_cards"]:
+            _append_prometheus_sample(
+                lines,
+                "happy_infer_engine_npu_device_info",
+                1,
+                **labels,
+                npu_device=device,
+            )
+        for statistic in ("now", "avg", "min", "max"):
+            _append_prometheus_sample(
+                lines,
+                "happy_infer_npu_aicore_percent",
+                row[statistic],
+                **labels,
+                statistic=statistic,
+            )
+        _append_prometheus_sample(
+            lines,
+            "happy_infer_npu_samples",
+            row["samples"],
+            **labels,
+        )
+
+        for metric_engine, values in _metric_engine_values(row.get("metrics")):
+            metric_labels = dict(labels, metric_engine=metric_engine)
+            prefix = values.get("prefix") if isinstance(values.get("prefix"), dict) else {}
+            external = (
+                values.get("external")
+                if isinstance(values.get("external"), dict)
+                else {}
+            )
+            prompt = values.get("prompt") if isinstance(values.get("prompt"), dict) else {}
+            prefix_queries = prefix.get("queries")
+            prefix_hits = prefix.get("hits")
+            external_queries = external.get("queries")
+            external_hits = external.get("hits")
+            _append_prometheus_sample(
+                lines,
+                "happy_infer_prefix_cache_queries_total",
+                prefix_queries,
+                **metric_labels,
+            )
+            _append_prometheus_sample(
+                lines,
+                "happy_infer_prefix_cache_hits_total",
+                prefix_hits,
+                **metric_labels,
+            )
+            _append_prometheus_sample(
+                lines,
+                "happy_infer_external_prefix_cache_queries_total",
+                external_queries,
+                **metric_labels,
+            )
+            _append_prometheus_sample(
+                lines,
+                "happy_infer_external_prefix_cache_hits_total",
+                external_hits,
+                **metric_labels,
+            )
+            _append_prometheus_sample(
+                lines,
+                "happy_infer_request_success_total",
+                values.get("requests"),
+                **metric_labels,
+            )
+            _append_prometheus_sample(
+                lines,
+                "happy_infer_request_prompt_tokens_total",
+                prompt.get("tokens"),
+                **metric_labels,
+            )
+            _append_prometheus_sample(
+                lines,
+                "happy_infer_request_prompt_count_total",
+                prompt.get("count"),
+                **metric_labels,
+            )
+            if (
+                prefix_hits is not None
+                and external_queries is not None
+                and external_hits is not None
+            ):
+                valid_tokens = float(prefix_hits) + float(external_queries)
+                if valid_tokens:
+                    _append_prometheus_sample(
+                        lines,
+                        "happy_infer_e2e_prefix_cache_hit_ratio",
+                        (float(prefix_hits) + float(external_hits)) / valid_tokens,
+                        **metric_labels,
+                    )
+
+    return "\n".join(lines) + "\n"
+
+
 def _render_table(headers, rows):
     widths = [len(header) for header in headers]
     for row in rows:
@@ -639,6 +850,17 @@ def make_handler(store, token=None, verify_source_ip=False, refresh_seconds=5.0)
 
         def do_GET(self):
             parsed = urlparse(self.path)
+            if parsed.path == "/metrics":
+                if not self._authorized():
+                    self._json(401, {"error": "invalid bearer token"})
+                    return
+                snapshot = store.snapshot(window_seconds=10.0)
+                self._send(
+                    200,
+                    render_prometheus_metrics(snapshot),
+                    "text/plain; version=0.0.4; charset=utf-8",
+                )
+                return
             if parsed.path == "/":
                 self._send(200, page, "text/html; charset=utf-8")
                 return

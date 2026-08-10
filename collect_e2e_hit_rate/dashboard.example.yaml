@@ -1,0 +1,54 @@
+# Happy Infer --watch 仪表盘配置示例。
+# columns 内键的书写顺序，决定 Engine 固定首列之后的终端、会话汇总和 HTML 表格列顺序；
+# charts 内键的书写顺序，决定 HTML 图表的展示顺序。
+# columns/charts 小节存在时：仅 value 为 on 的字段展示；off 和未列出的字段均隐藏。
+
+# 缓存 metrics 的收集来源：
+# master：主节点直接拉取配置中所有 Engine 的 /metrics（默认，兼容旧模式）。
+# agent：各节点 Agent 在本机拉取 /metrics 后上报给 Master；需要同时使用 --npu-master。
+metrics_source: master
+
+# 命中率与 NPU Avg/Min/Max 的滚动统计窗口。
+window: 10s
+
+# 终端刷新、Agent/Master 页面刷新与过程样本记录的间隔；不得大于 window。
+refresh: 5s
+
+# 是否在 Ctrl+C 后生成 JSONL 过程数据和 HTML 折线报告；默认关闭，只保留终端会话汇总。
+html_report: off
+
+# 仅当 html_report: on 时使用。相对路径相对于本 YAML 文件所在目录。
+report_dir: hit_rate_reports
+
+# Engine 名称固定为第一列，不在此处配置。
+# 以下键控制终端表格、Ctrl+C 会话汇总和 HTML 汇总表中 Engine 之后的列及顺序。
+columns:
+  # 该 Engine 自动分配到的 NPU 逻辑设备 / Die ID。
+  npu_devices: on
+  # 请求 Prompt token 总量；终端显示累计值 / 窗口增量。
+  prompt_tokens: on
+  # Prompt 样本数；通常与成功请求数含义接近，但以 Prompt 直方图 count 为准。
+  prompt_count: on
+  # 平均 Prompt 长度 = Prompt Tokens / Prompt Count。
+  avg_prompt: on
+  # 有效查询 token = Prefix Hit + External Query。
+  valid_tokens: on
+  # 本地 Prefix Cache 命中的 token 数。
+  prefix_hit: on
+  # External Prefix Cache 命中的 token 数。
+  external_hit: on
+  # 端到端命中率 = (Prefix Hit + External Hit) / Valid Tokens。
+  e2e_hit: on
+  # NPU AICore(%) 计算负载：Now / 窗口 Avg / Min / Max；无 NPU 数据时自动跳过。
+  npu_load: on
+
+# Ctrl+C 生成的离线 HTML 折线图。
+charts:
+  # 各 Engine 与 TOTAL 的窗口端到端命中率。
+  e2e_hit: on
+  # 各 Engine 与 TOTAL 的 NPU AICore(%) 计算负载。
+  npu_load: on
+  # TOTAL 的 Prompt、Valid、Prefix Hit、External Hit token 窗口趋势。
+  token_flow: on
+  # 各 Engine 与 TOTAL 的窗口平均 Prompt 长度。
+  avg_prompt: on
