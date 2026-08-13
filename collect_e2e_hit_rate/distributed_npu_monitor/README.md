@@ -3,7 +3,7 @@
 这是一个轻量分布式采集组件。推荐由 `collect_e2e_hit_rate.py --npu-master` 以独立子进程拉起 `distributed_npu_server.py`，将各节点的 metrics、NPU 负载、命中率终端表和可选 HTML 报告放在一起；独立 Master 脚本仍保留用于调试。
 
 - 主节点从已有 Proxy `--config` 中解析 `--prefiller-hosts/--prefiller-ports`，得到每个 IP 上的 Engine 及其顺序；
-- 每个计算节点的 Agent 每 5 秒采集一次本节点各 Engine 的 `/metrics`，同时执行本机 `npu-smi info`，将累计 metrics、`/metrics` 中的 Engine ID（例如 `Engine0`、`Engine1`）和每个 NPU 逻辑设备（Die）的 `AICore(%)` 一次上报；
+- 每个计算节点的 Agent 每 5 秒采集一次本节点各 Engine 的 `/metrics`，同时执行本机 `npu-smi info`，将累计 metrics、当前 `Waiting` / `Running` 队列深度、`/metrics` 中的 Engine ID（例如 `Engine0`、`Engine1`）和每个 NPU 逻辑设备（Die）的 `AICore(%)` 一次上报；
 - Master 下发当前节点在 Proxy 配置中的 Engine 端口、接收 Agent 样本并提供快照；使用 `--metrics-source agent` 时，主节点不再直接请求远端 Engine；
 - Collector 自动用“该 IP 的 NPU 逻辑设备数 ÷ 该 IP 的 Engine 数量”计算每个 Engine 的设备数；
 - Engine 按 Proxy 配置顺序、NPU 按全局 Device/Die ID 升序连续映射，无需用户指定数量；
@@ -81,14 +81,14 @@ Proxy 顺序 2: 10.0.0.11:8001 -> Engine1:8001 -> NPU 4,5,6,7
 Happy Infer - Distributed NPU Monitor
 Updated: 2026-07-30 20:45:00  Window: 10s  Refresh: 5s  Nodes: 8/8
 
-+-------------+--------------+-------------------------+--------------------------------+---------+-------+------+
-| IP          | Engine       | NPU Devices             | NPU Load Now/Avg/Min/Max       | Samples | Agent | Age  |
-+-------------+--------------+-------------------------+--------------------------------+---------+-------+------+
-| 10.0.0.11   | Engine0:8000 | 0,1,2,3,4,5,6,7         | 63.0% / 58.4% / 42.0% / 81.0% | 3       | OK    | 1.2s |
-| 10.0.0.11   | Engine1:8001 | 8,9,10,11,12,13,14,15  | 71.0% / 69.2% / 55.0% / 88.0% | 3       | OK    | 1.2s |
-| 10.0.0.12   | Engine0      | 0,1,2,3                 | 66.0% / 62.5% / 48.0% / 79.0% | 3       | OK    | 0.9s |
-| TOTAL       | --           | 32 devices              | 67.0% / 63.8% / 49.0% / 84.5% | 24      | OK    | --   |
-+-------------+--------------+-------------------------+--------------------------------+---------+-------+------+
++-------------+--------------+-------------------------+---------+---------+---------+-------+------+--------------------------------+
+| IP          | Engine       | NPU Devices             | Waiting | Running | Samples | Agent | Age  | NPU Load Now/Avg/Min/Max       |
++-------------+--------------+-------------------------+---------+---------+---------+-------+------+--------------------------------+
+| 10.0.0.11   | Engine0:8000 | 0,1,2,3,4,5,6,7         | 3       | 8       | 3       | OK    | 1.2s | 63.0% / 58.4% / 42.0% / 81.0% |
+| 10.0.0.11   | Engine1:8001 | 8,9,10,11,12,13,14,15  | 1       | 7       | 3       | OK    | 1.2s | 71.0% / 69.2% / 55.0% / 88.0% |
+| 10.0.0.12   | Engine0      | 0,1,2,3                 | 2       | 6       | 3       | OK    | 0.9s | 66.0% / 62.5% / 48.0% / 79.0% |
+| TOTAL       | --           | 32 devices              | 6       | 21      | 24      | OK    | --   | 67.0% / 63.8% / 49.0% / 84.5% |
++-------------+--------------+-------------------------+---------+---------+---------+-------+------+--------------------------------+
 ```
 
 `NPU Load` 始终表示 `AICore(%)` 计算负载，不是显存占用。多 Die 设备优先采用 `Device` ID；没有 `Device` 列时，Agent 会根据同一 NPU 下的多个 `Chip` 行生成连续 Die ID。`Ctrl+C` 会同时停止终端刷新和 HTTP Collector。
@@ -145,4 +145,4 @@ Collector 还提供无额外依赖的 Prometheus 兼容接口：
 GET http://<master-ip>:9108/metrics
 ~~~
 
-该接口输出标准 Prometheus 文本指标，包括 happy_infer_agent_up、happy_infer_npu_aicore_percent、缓存/请求/Prompt 累计 counter 和 happy_infer_e2e_prefix_cache_hit_ratio。标签稳定使用 node_ip、engine、metric_engine 和 npu_device，因此将来接入 Prometheus 只需抓取 Master；当前默认看板用法无需改变。配置了 shared token 时，Prometheus 抓取需要携带同一个 Bearer token。
+该接口输出标准 Prometheus 文本指标，包括 happy_infer_agent_up、happy_infer_npu_aicore_percent、缓存/请求/Prompt 累计 counter、当前 happy_infer_num_requests_waiting / happy_infer_num_requests_running Gauge 和 happy_infer_e2e_prefix_cache_hit_ratio。标签稳定使用 node_ip、engine、metric_engine 和 npu_device，因此将来接入 Prometheus 只需抓取 Master；当前默认看板用法无需改变。配置了 shared token 时，Prometheus 抓取需要携带同一个 Bearer token。

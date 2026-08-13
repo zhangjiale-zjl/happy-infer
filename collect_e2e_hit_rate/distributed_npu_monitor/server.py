@@ -366,6 +366,20 @@ def _format_load(value):
     return "--" if value is None else f"{float(value):.1f}%"
 
 
+def _queue_depth(metrics, field):
+    if not isinstance(metrics, dict):
+        return None
+    queue = metrics.get("queue")
+    if not isinstance(queue, dict):
+        return None
+    return queue.get(field)
+
+
+def _format_queue_depth(metrics, field):
+    value = _queue_depth(metrics, field)
+    return "--" if value is None else str(value)
+
+
 def _format_age(value):
     if value is None:
         return "--"
@@ -467,6 +481,10 @@ def render_prometheus_metrics(snapshot):
         "# TYPE happy_infer_request_prompt_tokens_total counter",
         "# HELP happy_infer_request_prompt_count_total Prompt count counter reported by vLLM.",
         "# TYPE happy_infer_request_prompt_count_total counter",
+        "# HELP happy_infer_num_requests_waiting Current waiting request count reported by vLLM.",
+        "# TYPE happy_infer_num_requests_waiting gauge",
+        "# HELP happy_infer_num_requests_running Current running request count reported by vLLM.",
+        "# TYPE happy_infer_num_requests_running gauge",
         "# HELP happy_infer_e2e_prefix_cache_hit_ratio Cumulative end-to-end prefix-cache hit ratio.",
         "# TYPE happy_infer_e2e_prefix_cache_hit_ratio gauge",
     ]
@@ -521,6 +539,7 @@ def render_prometheus_metrics(snapshot):
                 else {}
             )
             prompt = values.get("prompt") if isinstance(values.get("prompt"), dict) else {}
+            queue = values.get("queue") if isinstance(values.get("queue"), dict) else {}
             prefix_queries = prefix.get("queries")
             prefix_hits = prefix.get("hits")
             external_queries = external.get("queries")
@@ -567,6 +586,18 @@ def render_prometheus_metrics(snapshot):
                 prompt.get("count"),
                 **metric_labels,
             )
+            _append_prometheus_sample(
+                lines,
+                "happy_infer_num_requests_waiting",
+                queue.get("waiting"),
+                **metric_labels,
+            )
+            _append_prometheus_sample(
+                lines,
+                "happy_infer_num_requests_running",
+                queue.get("running"),
+                **metric_labels,
+            )
             if (
                 prefix_hits is not None
                 and external_queries is not None
@@ -611,15 +642,18 @@ def render_terminal(snapshot, listen, port, refresh_seconds):
         "IP",
         "Engine",
         "NPU Devices",
-        "NPU Load Now/Avg/Min/Max",
+        "Waiting",
+        "Running",
         "Samples",
         "Agent",
         "Age",
+        "NPU Load Now/Avg/Min/Max",
     ]
     table_rows = []
     represented_ips = set()
     for row in snapshot["rows"]:
         represented_ips.add(row["node_ip"])
+        queue_metrics = row.get("metrics") if row["state"] == "ok" else None
         load_stats = " / ".join(
             _format_load(row[key]) for key in ("now", "avg", "min", "max")
         )
@@ -628,10 +662,12 @@ def render_terminal(snapshot, listen, port, refresh_seconds):
                 row["node_ip"],
                 row["engine"],
                 ",".join(row["npu_cards"]) or "--",
-                load_stats,
+                _format_queue_depth(queue_metrics, "waiting"),
+                _format_queue_depth(queue_metrics, "running"),
                 row["samples"],
                 row["state"].upper(),
                 _format_age(row["age_seconds"]),
+                load_stats,
             ]
         )
     for node in snapshot["nodes"]:
@@ -642,25 +678,39 @@ def render_terminal(snapshot, listen, port, refresh_seconds):
                 node["node_ip"],
                 "--",
                 "--",
-                "-- / -- / -- / --",
+                "--",
+                "--",
                 0,
                 node["state"].upper(),
                 _format_age(node["age_seconds"]),
+                "-- / -- / -- / --",
             ]
         )
     table_rows.sort(key=lambda row: (ip_sort_key(row[0]), row[1]))
 
     card_count = sum(len(row["npu_cards"]) for row in snapshot["rows"] if row["state"] == "ok")
+    queue_totals = {}
+    active_rows = [row for row in snapshot["rows"] if row["state"] == "ok"]
+    for field in ("waiting", "running"):
+        values = [
+            _queue_depth(row.get("metrics"), field)
+            for row in active_rows
+        ]
+        queue_totals[field] = (
+            None if not values or any(value is None for value in values) else sum(values)
+        )
     total = snapshot["total"]
     table_rows.append(
         [
             "TOTAL",
             "--",
             f"{card_count} devices",
-            " / ".join(_format_load(total[key]) for key in ("now", "avg", "min", "max")),
+            "--" if queue_totals["waiting"] is None else str(queue_totals["waiting"]),
+            "--" if queue_totals["running"] is None else str(queue_totals["running"]),
             total["samples"],
             total["state"].upper(),
             "--",
+            " / ".join(_format_load(total[key]) for key in ("now", "avg", "min", "max")),
         ]
     )
 
@@ -675,6 +725,7 @@ def render_terminal(snapshot, listen, port, refresh_seconds):
         "",
         _render_table(headers, table_rows),
         "NPU Load = AICore(%) compute utilization; values are Now / window Avg / Min / Max.",
+        "Waiting / Running = current vLLM request queue gauges from the latest Agent sample.",
     ]
     problems = [
         node

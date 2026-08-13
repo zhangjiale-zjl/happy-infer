@@ -234,6 +234,17 @@ def _normalize_counter_pair(value, name, optional=False):
     return pair
 
 
+def _normalize_request_queue(value, name):
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ProtocolError(f"{name} must be an object or null")
+    return {
+        "waiting": _normalize_counter(value.get("waiting"), f"{name}.waiting"),
+        "running": _normalize_counter(value.get("running"), f"{name}.running"),
+    }
+
+
 def _normalize_metric_counters(value, name):
     if not isinstance(value, dict):
         raise ProtocolError(f"{name} must be an object")
@@ -261,6 +272,7 @@ def _normalize_metric_counters(value, name):
         ),
         "requests": _normalize_counter(value.get("requests"), f"{name}.requests"),
         "prompt": prompt,
+        "queue": _normalize_request_queue(value.get("queue"), f"{name}.queue"),
     }
 
 

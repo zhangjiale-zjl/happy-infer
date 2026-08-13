@@ -140,32 +140,44 @@ def expand_shell_value(value: str, assignments):
     )
 
 def parse_proxy_config_text(text: str):
-    """从 Proxy 启动命令中解析 --prefiller-hosts/ports。"""
+    """从包含 prefiller 参数的 Proxy 命令中解析 metrics endpoint。"""
+    command_blocks = []
     command_parts = []
-    collecting = False
 
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if line.startswith("#"):
             line = line[1:].lstrip()
-
-        if not collecting:
-            if "load_balance_proxy_server_example.py" not in line:
-                continue
-            collecting = True
+        if not line:
+            continue
 
         continued = line.endswith("\\")
         if continued:
             line = line[:-1].rstrip()
         command_parts.append(line)
         if not continued:
-            break
+            command_blocks.append(" ".join(command_parts))
+            command_parts = []
 
-    if not command_parts:
-        raise ValueError("未找到 load_balance_proxy_server_example.py 启动命令")
+    if command_parts:
+        command_blocks.append(" ".join(command_parts))
+
+    candidate_blocks = [
+        command
+        for command in command_blocks
+        if "--prefiller-hosts" in command and "--prefiller-ports" in command
+    ]
+    if not candidate_blocks:
+        raise ValueError(
+            "未找到同时包含 --prefiller-hosts 和 --prefiller-ports 的启动命令"
+        )
+    if len(candidate_blocks) > 1:
+        raise ValueError(
+            "找到多个同时包含 --prefiller-hosts 和 --prefiller-ports 的启动命令"
+        )
 
     try:
-        tokens = shlex.split(" ".join(command_parts), comments=True, posix=True)
+        tokens = shlex.split(candidate_blocks[0], comments=True, posix=True)
     except ValueError as exc:
         raise ValueError(f"Proxy 启动命令解析失败: {exc}") from exc
 
@@ -300,6 +312,10 @@ PROMPT_TOKEN_METRIC_NAMES = {
     "vllm:request_prompt_tokens_sum": "tokens",
     "vllm:request_prompt_tokens_count": "count",
 }
+REQUEST_QUEUE_METRIC_NAMES = {
+    "vllm:num_requests_waiting": "waiting",
+    "vllm:num_requests_running": "running",
+}
 
 
 def engine_sort_key(engine):
@@ -387,6 +403,50 @@ def parse_prompt_token_stats(text, engines):
             {engine_names[0]: endpoint.copy()}, endpoint["tokens"], endpoint["count"]
         )
     return {}, endpoint["tokens"], endpoint["count"]
+
+
+def parse_request_queue_depths(text, engines):
+    """Return current waiting/running request gauges by Engine and endpoint."""
+    by_engine = defaultdict(lambda: {"waiting": None, "running": None})
+    endpoint = {"waiting": None, "running": None}
+    has_engine_samples = False
+    has_endpoint_samples = False
+
+    def add_value(target, field_name, value):
+        current = target[field_name]
+        target[field_name] = value if current is None else current + value
+
+    for name, engine, value in iter_metric_samples(text):
+        field_name = REQUEST_QUEUE_METRIC_NAMES.get(name)
+        if field_name is None:
+            continue
+        if engine is None:
+            add_value(endpoint, field_name, value)
+            has_endpoint_samples = True
+        else:
+            add_value(by_engine[engine or "0"], field_name, value)
+            has_engine_samples = True
+
+    if has_engine_samples:
+        result = {engine: values.copy() for engine, values in by_engine.items()}
+        total = {
+            field_name: (
+                None
+                if any(values[field_name] is None for values in result.values())
+                else sum(values[field_name] for values in result.values())
+            )
+            for field_name in ("waiting", "running")
+        }
+        if engines and not set(engines).issubset(result):
+            total = {"waiting": None, "running": None}
+        return result, total
+    if not has_endpoint_samples:
+        return {}, None
+
+    engine_names = sorted(engines, key=engine_sort_key)
+    if len(engine_names) == 1:
+        return {engine_names[0]: endpoint.copy()}, endpoint.copy()
+    return {}, endpoint
 
 
 def parse_metrics(text: str):
@@ -726,6 +786,9 @@ class MetricsSnapshot:
     prompt: dict = field(default_factory=dict)
     total_prompt_tokens: Optional[int] = None
     total_prompt_count: Optional[int] = None
+    queues: dict = field(default_factory=dict)
+    total_waiting: Optional[int] = None
+    total_running: Optional[int] = None
     npu_loads: dict = field(default_factory=dict)
     npu_load_window_avg: dict = field(default_factory=dict)
     npu_load_window_min: dict = field(default_factory=dict)
@@ -879,6 +942,7 @@ def build_distributed_metrics_snapshot(distributed, endpoints):
     external = {}
     requests = {}
     prompt = {}
+    queues = {}
     received_targets = set()
 
     for row in distributed.get("rows", []):
@@ -894,6 +958,8 @@ def build_distributed_metrics_snapshot(distributed, endpoints):
             requests[target] = metrics["requests"]
         if metrics.get("prompt") is not None:
             prompt[target] = dict(metrics["prompt"])
+        if metrics.get("queue") is not None:
+            queues[target] = dict(metrics["queue"])
 
     expected_targets = set(aliases.values())
     missing_targets = sorted(expected_targets - received_targets)
@@ -928,6 +994,9 @@ def build_distributed_metrics_snapshot(distributed, endpoints):
         prompt=prompt,
         total_prompt_tokens=aggregate_optional(prompt, "tokens"),
         total_prompt_count=aggregate_optional(prompt, "count"),
+        queues=queues,
+        total_waiting=aggregate_optional(queues, "waiting"),
+        total_running=aggregate_optional(queues, "running"),
     )
 
 
@@ -936,7 +1005,7 @@ def merge_distributed_npu_snapshot(current, distributed, endpoints):
     aliases = build_distributed_npu_engine_aliases(endpoints)
     known_engines = {
         _display_engine_name(engine)
-        for engine in set(current.prefix) | set(current.external)
+        for engine in set(current.prefix) | set(current.external) | set(current.queues)
     }
     current.npu_load_enabled = True
     unmatched = []
@@ -1014,6 +1083,11 @@ def collect_metrics_snapshot(endpoints, quiet=False):
     total_prompt_count = 0
     all_prompt_token_totals_available = True
     all_prompt_count_totals_available = True
+    queues = {}
+    total_waiting = 0
+    total_running = 0
+    all_waiting_totals_available = True
+    all_running_totals_available = True
     multiple_endpoints = len(endpoints) > 1
 
     for host, port in endpoints:
@@ -1023,6 +1097,10 @@ def collect_metrics_snapshot(endpoints, quiet=False):
         metrics_text = fetch_metrics(host, port)
         endpoint_prefix, endpoint_external = parse_metrics(metrics_text)
         endpoint_engines = set(endpoint_prefix) | set(endpoint_external)
+        endpoint_queues, endpoint_total_queue = parse_request_queue_depths(
+            metrics_text, endpoint_engines
+        )
+        endpoint_engines.update(endpoint_queues)
         endpoint_requests, endpoint_total_requests = parse_request_counts(
             metrics_text, endpoint_engines
         )
@@ -1035,11 +1113,13 @@ def collect_metrics_snapshot(endpoints, quiet=False):
             endpoint_external = namespace_metrics(endpoint_external, endpoint)
             endpoint_requests = namespace_counts(endpoint_requests, endpoint)
             endpoint_prompt = namespace_metrics(endpoint_prompt, endpoint)
+            endpoint_queues = namespace_metrics(endpoint_queues, endpoint)
 
         prefix.update(endpoint_prefix)
         external.update(endpoint_external)
         requests.update(endpoint_requests)
         prompt.update(endpoint_prompt)
+        queues.update(endpoint_queues)
         if endpoint_total_requests is None:
             all_request_totals_available = False
         else:
@@ -1052,6 +1132,14 @@ def collect_metrics_snapshot(endpoints, quiet=False):
             all_prompt_count_totals_available = False
         else:
             total_prompt_count += endpoint_prompt_count
+        if endpoint_total_queue is None or endpoint_total_queue["waiting"] is None:
+            all_waiting_totals_available = False
+        else:
+            total_waiting += endpoint_total_queue["waiting"]
+        if endpoint_total_queue is None or endpoint_total_queue["running"] is None:
+            all_running_totals_available = False
+        else:
+            total_running += endpoint_total_queue["running"]
 
     if not all_request_totals_available:
         total_requests = None
@@ -1059,6 +1147,10 @@ def collect_metrics_snapshot(endpoints, quiet=False):
         total_prompt_tokens = None
     if not all_prompt_count_totals_available:
         total_prompt_count = None
+    if not all_waiting_totals_available:
+        total_waiting = None
+    if not all_running_totals_available:
+        total_running = None
     return MetricsSnapshot(
         prefix=prefix,
         external=external,
@@ -1067,6 +1159,9 @@ def collect_metrics_snapshot(endpoints, quiet=False):
         prompt=prompt,
         total_prompt_tokens=total_prompt_tokens,
         total_prompt_count=total_prompt_count,
+        queues=queues,
+        total_waiting=total_waiting,
+        total_running=total_running,
     )
 
 
@@ -1109,6 +1204,8 @@ DASHBOARD_COLUMN_HEADERS = {
     "prefix_hit": {"watch": "Prefix Hit T/W", "session": "Prefix Hit"},
     "external_hit": {"watch": "External Hit T/W", "session": "External Hit"},
     "e2e_hit": {"watch": "E2E Hit T/W", "session": "E2E Hit"},
+    "waiting": {"watch": "Waiting", "session": "Waiting (Last)"},
+    "running": {"watch": "Running", "session": "Running (Last)"},
     "npu_load": {
         "watch": "NPU Load Now/Avg/Min/Max",
         "session": "NPU Load Avg/Min/Max",
@@ -1388,6 +1485,7 @@ def _engine_values(snapshot, engine):
     prefix = snapshot.prefix.get(engine, {})
     external = snapshot.external.get(engine)
     prompt = snapshot.prompt.get(engine, {})
+    queue = snapshot.queues.get(engine)
     prompt_tokens = prompt.get("tokens")
     prompt_count = prompt.get("count")
     prefix_hits = prefix.get("hits", 0)
@@ -1405,6 +1503,8 @@ def _engine_values(snapshot, engine):
         "external_queries": external_queries,
         "external_hits": external_hits,
         "hit_tokens": hit_tokens,
+        "waiting": None if queue is None else queue.get("waiting"),
+        "running": None if queue is None else queue.get("running"),
     }
 
 
@@ -1415,7 +1515,7 @@ def _rate(hits, queries):
 def build_dashboard_rows(current, baseline):
     """Build per-engine rows plus an aggregate row for the terminal UI."""
     engines = sorted(
-        set(current.prefix) | set(current.external),
+        set(current.prefix) | set(current.external) | set(current.queues),
         key=engine_sort_key,
     )
     rows = []
@@ -1466,6 +1566,8 @@ def build_dashboard_rows(current, baseline):
             "npu_load_max": current.npu_load_window_max.get(display_engine),
             "npu_cards": current.npu_cards.get(display_engine, ()),
             "npu_load_enabled": current.npu_load_enabled,
+            "waiting": total["waiting"],
+            "running": total["running"],
             "total": total,
             "window": window,
         })
@@ -1501,6 +1603,8 @@ def build_dashboard_rows(current, baseline):
     window_values["avg_prompt"] = _average(
         window_values["prompt_tokens"], window_values["prompt_count"]
     )
+    total_values["waiting"] = current.total_waiting
+    total_values["running"] = current.total_running
     rows.append({
         "engine": "TOTAL",
         "total_rate": _rate(total_values["hit_tokens"], total_values["valid_tokens"]),
@@ -1511,6 +1615,8 @@ def build_dashboard_rows(current, baseline):
         "npu_load_max": current.npu_load_window_max.get("TOTAL"),
         "npu_cards": current.npu_cards.get("TOTAL", ()),
         "npu_load_enabled": current.npu_load_enabled,
+        "waiting": total_values["waiting"],
+        "running": total_values["running"],
         "total": total_values,
         "window": window_values,
     })
@@ -1577,6 +1683,10 @@ def _watch_dashboard_cell(row, column):
         return _format_pair(total["external_hits"], window["external_hits"], _format_count)
     if column == "e2e_hit":
         return _format_pair(row["total_rate"], row["window_rate"], _format_rate)
+    if column == "waiting":
+        return _format_count(row["waiting"])
+    if column == "running":
+        return _format_count(row["running"])
     if column == "npu_load":
         return _format_load_stats(
             row["npu_load_now"],
@@ -1607,6 +1717,10 @@ def _session_dashboard_cell(row, column, npu_session_stats):
         return _format_count(session["external_hits"])
     if column == "e2e_hit":
         return _format_rate(row["window_rate"])
+    if column == "waiting":
+        return _format_count(row["waiting"])
+    if column == "running":
+        return _format_count(row["running"])
     if column == "npu_load":
         return _format_load_summary(npu_session_stats.get(row["engine"]))
     raise ValueError(f"unsupported dashboard column: {column}")
@@ -1693,6 +1807,11 @@ def render_dashboard(
         "Prompt = vllm:request_prompt_tokens_sum/count; Avg Prompt = Tokens / Count.",
         "N/A means the endpoint metric cannot be attributed safely to an Engine.",
     ])
+    if "waiting" in columns or "running" in columns:
+        lines.append(
+            "Waiting / Running = current vllm:num_requests_waiting / "
+            "vllm:num_requests_running gauges."
+        )
     if show_npu and "npu_load" in columns:
         lines.append(
             "NPU Load Now/Avg/Min/Max = AICore(%) current and rolling-window stats."
@@ -1750,6 +1869,8 @@ def build_report_sample(
             "npu_load_max": row["npu_load_max"],
             "npu_cards": list(row["npu_cards"]),
             "npu_load_enabled": row["npu_load_enabled"],
+            "waiting": row["waiting"],
+            "running": row["running"],
             "total": _copy_report_period(row["total"]),
             "window": _copy_report_period(row["window"]),
         })
@@ -1819,7 +1940,10 @@ def render_session_summary(
         f"Observed duration: {format_duration(duration_seconds)}",
     ]
     lines.extend(_render_dashboard_table(headers, table_rows, columns))
-    lines.append("Values cover the interval from the first to the last sample.")
+    lines.append(
+        "Values cover the interval from the first to the last sample; "
+        "Waiting/Running are from the final sample."
+    )
     return "\n".join(lines)
 
 
@@ -2161,6 +2285,16 @@ def render_html_report(
             "Session E2E hit",
             _format_rate(session_total["window_rate"]),
             " primary",
+        ),
+        "waiting": (
+            "Waiting requests (last)",
+            _format_count(session_total["waiting"]),
+            "",
+        ),
+        "running": (
+            "Running requests (last)",
+            _format_count(session_total["running"]),
+            "",
         ),
         "npu_load": (
             "NPU load avg/min/max",

@@ -166,12 +166,16 @@ class TestMultipleEndpoints(unittest.TestCase):
                 'vllm:prefix_cache_hits_total{engine="0"} 20',
                 'vllm:external_prefix_cache_queries_total{engine="0"} 80',
                 'vllm:external_prefix_cache_hits_total{engine="0"} 40',
+                'vllm:num_requests_waiting 3',
+                'vllm:num_requests_running 2',
             ]),
             "\n".join([
                 'vllm:prefix_cache_queries_total{engine="0"} 200',
                 'vllm:prefix_cache_hits_total{engine="0"} 30',
                 'vllm:external_prefix_cache_queries_total{engine="0"} 70',
                 'vllm:external_prefix_cache_hits_total{engine="0"} 35',
+                'vllm:num_requests_waiting 4',
+                'vllm:num_requests_running 5',
             ]),
         ]
 
@@ -191,6 +195,12 @@ class TestMultipleEndpoints(unittest.TestCase):
             snapshot.external["10.0.0.2:8001/Engine0"]["hits"],
             35,
         )
+        self.assertEqual(
+            snapshot.queues["10.0.0.1:8000/Engine0"],
+            {"waiting": 3, "running": 2},
+        )
+        self.assertEqual(snapshot.total_waiting, 7)
+        self.assertEqual(snapshot.total_running, 7)
         self.assertEqual(fetch.call_count, 2)
 
     def test_parse_json_config_single_endpoint(self):
@@ -235,7 +245,7 @@ class TestMultipleEndpoints(unittest.TestCase):
 
     def test_parse_proxy_config_uses_prefill_instances_only(self):
         config = "\n".join([
-            "# python load_balance_proxy_server_example.py \\",
+            "# python custom_proxy_launcher.py \\",
             "#   --host 0.0.0.0 --port 9000 --workers 2 \\",
             "#   --prefiller-hosts 127.0.0.1 127.0.0.2 \\",
             "#   --prefiller-ports 8100 8101 \\",
@@ -250,13 +260,22 @@ class TestMultipleEndpoints(unittest.TestCase):
             [("127.0.0.1", 8100), ("127.0.0.2", 8101)],
         )
 
+    def test_parse_proxy_config_rejects_ambiguous_prefiller_commands(self):
+        config = "\n".join([
+            "python first_proxy.py --prefiller-hosts 10.0.0.1 --prefiller-ports 8000",
+            "python second_proxy.py --prefiller-hosts 10.0.0.2 --prefiller-ports 8001",
+        ])
+
+        with self.assertRaisesRegex(ValueError, "找到多个"):
+            parse_proxy_config_text(config)
+
     def test_parse_proxy_config_expands_static_shell_variables(self):
         config = "\n".join([
             "# node_p0_0_ip=10.0.0.1",
             'export node_p0_1_ip="10.0.0.2"',
             "node_p0_0_port=6700",
             "# node_p0_1_port=6701",
-            "# python load_balance_proxy_server_example.py \\",
+            "# python arbitrary_proxy_entry.py \\",
             "#   --prefiller-hosts $node_p0_0_ip ${node_p0_1_ip} \\",
             "#   --prefiller-ports ${node_p0_0_port} $node_p0_1_port \\",
             "#   --decoder-hosts 10.0.0.3 --decoder-ports 6800",
@@ -271,7 +290,7 @@ class TestMultipleEndpoints(unittest.TestCase):
 
     def test_parse_proxy_config_uses_environment_variables(self):
         config = " ".join([
-            "python load_balance_proxy_server_example.py",
+            "python arbitrary_proxy_entry.py",
             "--prefiller-hosts $PREFILL_TEST_IP",
             "--prefiller-ports 6700",
         ])
@@ -281,7 +300,7 @@ class TestMultipleEndpoints(unittest.TestCase):
 
     def test_parse_proxy_config_rejects_unresolved_shell_variable(self):
         config = " ".join([
-            "python load_balance_proxy_server_example.py",
+            "python arbitrary_proxy_entry.py",
             "--prefiller-hosts $UNDEFINED_PREFILL_IP",
             "--prefiller-ports 6700",
         ])
@@ -291,7 +310,7 @@ class TestMultipleEndpoints(unittest.TestCase):
     def test_parse_proxy_config_rejects_dynamic_shell_expression(self):
         config = "\n".join([
             "node_p0_0_ip=$(hostname -I)",
-            "python load_balance_proxy_server_example.py \\",
+            "python arbitrary_proxy_entry.py \\",
             "  --prefiller-hosts $node_p0_0_ip \\",
             "  --prefiller-ports 6700",
         ])
@@ -299,7 +318,7 @@ class TestMultipleEndpoints(unittest.TestCase):
             parse_proxy_config_text(config)
     def test_parse_proxy_config_rejects_mismatched_prefill_values(self):
         config = " ".join([
-            "python load_balance_proxy_server_example.py",
+            "python arbitrary_proxy_entry.py",
             "--prefiller-hosts 127.0.0.1 127.0.0.2",
             "--prefiller-ports 8100",
         ])
@@ -308,7 +327,7 @@ class TestMultipleEndpoints(unittest.TestCase):
 
     def test_parse_proxy_config_file(self):
         config = " ".join([
-            "python load_balance_proxy_server_example.py",
+            "python arbitrary_proxy_entry.py",
             "--prefiller-hosts 10.0.0.1 10.0.0.2",
             "--prefiller-ports 8000 8001",
         ])
@@ -361,7 +380,9 @@ class TestMultipleEndpoints(unittest.TestCase):
                 "refresh": "5s",
                 "columns": {
                     "e2e_hit": "on",
+                    "waiting": "on",
                     "prompt_tokens": "off",
+                    "running": "on",
                     "valid_tokens": "on",
                 },
                 "charts": {
@@ -377,7 +398,7 @@ class TestMultipleEndpoints(unittest.TestCase):
         self.assertEqual(config.refresh_seconds, 5.0)
         self.assertEqual(
             config.view.columns,
-            ("engine", "e2e_hit", "valid_tokens"),
+            ("engine", "e2e_hit", "waiting", "running", "valid_tokens"),
         )
         self.assertEqual(config.view.charts, ("avg_prompt",))
 

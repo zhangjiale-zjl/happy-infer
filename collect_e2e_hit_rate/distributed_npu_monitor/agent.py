@@ -20,6 +20,7 @@ try:
         fetch_metrics,
         parse_metrics,
         parse_prompt_token_stats,
+        parse_request_queue_depths,
         parse_request_counts,
     )
 except ImportError:
@@ -28,6 +29,7 @@ except ImportError:
         fetch_metrics,
         parse_metrics,
         parse_prompt_token_stats,
+        parse_request_queue_depths,
         parse_request_counts,
     )
 
@@ -86,6 +88,8 @@ def parse_endpoint_metrics(text):
     if not prefix:
         raise MetricsFetchError("prefix cache metrics not found in local endpoint")
     engines = set(prefix) | set(external)
+    queues_by_engine, total_queue = parse_request_queue_depths(text, engines)
+    engines.update(queues_by_engine)
     requests_by_engine, total_requests = parse_request_counts(text, engines)
     prompt_by_engine, prompt_tokens, prompt_count = parse_prompt_token_stats(
         text, engines
@@ -111,6 +115,7 @@ def parse_endpoint_metrics(text):
                 f"duplicate normalized metrics Engine ID {engine_id!r}"
             )
         engine_prompt = prompt_by_engine.get(engine)
+        engine_queue = queues_by_engine.get(engine)
         metric_engines[engine_id] = {
             "prefix": dict(prefix.get(engine) or {"queries": 0, "hits": 0}),
             "external": (
@@ -118,6 +123,7 @@ def parse_endpoint_metrics(text):
             ),
             "requests": requests_by_engine.get(engine),
             "prompt": None if engine_prompt is None else dict(engine_prompt),
+            "queue": None if engine_queue is None else dict(engine_queue),
         }
 
     return {
@@ -130,6 +136,7 @@ def parse_endpoint_metrics(text):
             if prompt_tokens is None and prompt_count is None
             else {"tokens": prompt_tokens, "count": prompt_count}
         ),
+        "queue": total_queue,
     }
 
 

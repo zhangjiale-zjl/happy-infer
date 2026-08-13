@@ -64,6 +64,8 @@ vllm:external_prefix_cache_hits_total{engine="0"} 30
 vllm:request_success_total{finished_reason="stop"} 5
 vllm:request_prompt_tokens_sum 5000
 vllm:request_prompt_tokens_count 5
+vllm:num_requests_waiting 3
+vllm:num_requests_running 2
 """
 
     def test_rejects_endpoint_without_prefix_cache_metrics(self):
@@ -80,12 +82,14 @@ vllm:request_prompt_tokens_count 5
                         "external": {"queries": 60, "hits": 30},
                         "requests": 5,
                         "prompt": {"tokens": 5000, "count": 5},
+                        "queue": {"waiting": 3, "running": 2},
                     }
                 },
                 "prefix": {"queries": 100, "hits": 40},
                 "external": {"queries": 60, "hits": 30},
                 "requests": 5,
                 "prompt": {"tokens": 5000, "count": 5},
+                "queue": {"waiting": 3, "running": 2},
             },
         )
 
@@ -175,16 +179,19 @@ class TestNpuProtocol(unittest.TestCase):
                         "external": {"queries": 60, "hits": 30},
                         "requests": 5,
                         "prompt": {"tokens": 5000, "count": 5},
+                        "queue": {"waiting": 3, "running": 2},
                     }
                 },
                 "prefix": {"queries": 100, "hits": 40},
                 "external": {"queries": 60, "hits": 30},
                 "requests": 5,
                 "prompt": {"tokens": 5000, "count": 5},
+                "queue": {"waiting": 3, "running": 2},
             }
         }
         normalized = normalize_sample(payload)
         self.assertEqual(normalized["metrics"]["8000"]["prompt"]["count"], 5)
+        self.assertEqual(normalized["metrics"]["8000"]["queue"]["waiting"], 3)
 
     def test_rejects_incomplete_prefix_counter_pair(self):
         payload = sample("10.0.0.11", 20.0)
@@ -334,12 +341,14 @@ class TestCollectorHttp(unittest.TestCase):
                         "external": {"queries": 60, "hits": 30},
                         "requests": 5,
                         "prompt": {"tokens": 5000, "count": 5},
+                        "queue": {"waiting": 3, "running": 2},
                     }
                 },
                 "prefix": {"queries": 100, "hits": 40},
                 "external": {"queries": 60, "hits": 30},
                 "requests": 5,
                 "prompt": {"tokens": 5000, "count": 5},
+                "queue": {"waiting": 3, "running": 2},
             }
         }
         body = json.dumps(payload).encode("utf-8")
@@ -371,10 +380,13 @@ class TestCollectorHttp(unittest.TestCase):
         )
         self.assertEqual(snapshot["rows"][0]["metric_engine_ids"], ["Engine0"])
         self.assertEqual(snapshot["rows"][0]["metrics"]["prompt"]["tokens"], 5000)
+        self.assertEqual(snapshot["rows"][0]["metrics"]["queue"]["waiting"], 3)
         terminal = render_terminal(snapshot, "0.0.0.0", 9108, 5.0)
         self.assertIn("10.0.0.11", terminal)
         self.assertIn("55.0% / 55.0% / 55.0% / 55.0%", terminal)
         self.assertIn("NPU Load Now/Avg/Min/Max", terminal)
+        self.assertIn("Waiting", terminal)
+        self.assertIn("Running", terminal)
 
         metrics_request = Request(
             self.base_url + "/metrics",
@@ -394,6 +406,10 @@ class TestCollectorHttp(unittest.TestCase):
         )
         self.assertIn(
             'happy_infer_e2e_prefix_cache_hit_ratio{engine="Engine0",metric_engine="Engine0",node_ip="10.0.0.11"} 0.7',
+            prometheus,
+        )
+        self.assertIn(
+            'happy_infer_num_requests_waiting{engine="Engine0",metric_engine="Engine0",node_ip="10.0.0.11"} 3',
             prometheus,
         )
 

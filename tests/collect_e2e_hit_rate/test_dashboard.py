@@ -21,6 +21,7 @@ from collect_e2e_hit_rate.collect_e2e_hit_rate import (
     parse_metrics,
     parse_npu_smi_info,
     parse_prompt_token_stats,
+    parse_request_queue_depths,
     parse_request_counts,
     merge_distributed_npu_snapshot,
     render_dashboard,
@@ -68,6 +69,24 @@ class TestPrometheusParsing(unittest.TestCase):
         by_engine, total = parse_request_counts(text, {"0", "1"})
         self.assertEqual(by_engine, {"0": 4, "1": 6})
         self.assertEqual(total, 10)
+
+    def test_queue_gauges_are_attributed_for_a_single_engine(self):
+        text = '\n'.join([
+            'vllm:num_requests_waiting 3',
+            'vllm:num_requests_running 2',
+        ])
+        by_engine, total = parse_request_queue_depths(text, {"0"})
+        self.assertEqual(by_engine, {"0": {"waiting": 3, "running": 2}})
+        self.assertEqual(total, {"waiting": 3, "running": 2})
+
+    def test_unlabelled_queue_gauges_are_not_split_across_engines(self):
+        text = '\n'.join([
+            'vllm:num_requests_waiting 3',
+            'vllm:num_requests_running 2',
+        ])
+        by_engine, total = parse_request_queue_depths(text, {"0", "1"})
+        self.assertEqual(by_engine, {})
+        self.assertEqual(total, {"waiting": 3, "running": 2})
 
 
     def test_prompt_histogram_is_attributed_for_a_single_engine(self):
@@ -167,6 +186,21 @@ class TestDashboard(unittest.TestCase):
         self.assertEqual(engine["window"]["avg_prompt"], 1600)
         self.assertEqual(rows[-1]["window"]["avg_prompt"], 1600)
 
+    def test_queue_depths_are_current_values_not_window_deltas(self):
+        baseline = self.snapshot(20, 80, 40, 10)
+        baseline.queues = {"0": {"waiting": 9, "running": 1}}
+        baseline.total_waiting = 9
+        baseline.total_running = 1
+        current = self.snapshot(50, 150, 90, 15)
+        current.queues = {"0": {"waiting": 3, "running": 2}}
+        current.total_waiting = 3
+        current.total_running = 2
+        rows = build_dashboard_rows(current, baseline)
+        self.assertEqual(rows[0]["waiting"], 3)
+        self.assertEqual(rows[0]["running"], 2)
+        self.assertEqual(rows[-1]["waiting"], 3)
+        self.assertEqual(rows[-1]["running"], 2)
+
     def test_renderer_contains_engine_and_total_rows(self):
         baseline = self.snapshot(20, 80, 40, 10)
         current = self.snapshot(50, 150, 90, 15)
@@ -177,6 +211,8 @@ class TestDashboard(unittest.TestCase):
         self.assertIn("Prompt Tokens T/W", output)
         self.assertIn("Prompt Count T/W", output)
         self.assertNotIn("Requests T/W", output)
+        self.assertIn("Waiting", output)
+        self.assertIn("Running", output)
         header = next(line for line in output.splitlines() if line.startswith("| Engine"))
         expected_order = [
             "Prompt Tokens T/W",
@@ -413,6 +449,7 @@ class TestDistributedNpuDashboard(unittest.TestCase):
                         "external": {"queries": 60, "hits": 30},
                         "requests": 5,
                         "prompt": {"tokens": 5000, "count": 5},
+                        "queue": {"waiting": 3, "running": 2},
                     },
                 },
                 {
@@ -428,6 +465,7 @@ class TestDistributedNpuDashboard(unittest.TestCase):
                         "external": {"queries": 120, "hits": 60},
                         "requests": 10,
                         "prompt": {"tokens": 12000, "count": 10},
+                        "queue": {"waiting": 4, "running": 5},
                     },
                 },
             ],
@@ -464,7 +502,7 @@ class TestDistributedNpuDashboard(unittest.TestCase):
             config_file = os.path.join(directory, "start_proxy.sh")
             with open(config_file, "w", encoding="utf-8") as file:
                 file.write(
-                    "python load_balance_proxy_server_example.py "
+                    "python arbitrary_proxy_entry.py "
                     "--prefiller-hosts 127.0.0.1 "
                     "--prefiller-ports 8000"
                 )
@@ -513,6 +551,12 @@ class TestDistributedNpuDashboard(unittest.TestCase):
         self.assertEqual(snapshot.total_requests, 15)
         self.assertEqual(snapshot.total_prompt_tokens, 17000)
         self.assertEqual(snapshot.total_prompt_count, 15)
+        self.assertEqual(
+            snapshot.queues["10.0.0.11:8000/Engine0"],
+            {"waiting": 3, "running": 2},
+        )
+        self.assertEqual(snapshot.total_waiting, 7)
+        self.assertEqual(snapshot.total_running, 7)
 
     def test_rejects_incomplete_agent_metrics_without_polluting_window(self):
         distributed = self.distributed_snapshot()

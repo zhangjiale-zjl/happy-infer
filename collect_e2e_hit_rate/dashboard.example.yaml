@@ -39,6 +39,10 @@ columns:
   external_hit: on
   # 端到端命中率 = (Prefix Hit + External Hit) / Valid Tokens。
   e2e_hit: on
+  # 当前等待调度的请求数；瞬时 Gauge，不参与窗口累计或 Avg/Min/Max 统计。
+  waiting: on
+  # 当前正在执行的请求数；瞬时 Gauge，不参与窗口累计或 Avg/Min/Max 统计。
+  running: on
   # NPU AICore(%) 计算负载：Now / 窗口 Avg / Min / Max；无 NPU 数据时自动跳过。
   npu_load: on
 

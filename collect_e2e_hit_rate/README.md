@@ -39,8 +39,12 @@ python collect_e2e_hit_rate.py \
 | `Prefix Hit` | 本地 Prefix Cache 命中的 token 数 |
 | `External Hit` | External Prefix Cache 命中的 token 数 |
 | `E2E Hit` | `(Prefix Hit + External Hit) / Valid Tokens` |
+| `Waiting` | 当前等待调度的请求数，来自 `vllm:num_requests_waiting` |
+| `Running` | 当前正在执行的请求数，来自 `vllm:num_requests_running` |
 
 同一统计范围内，`Prompt Count × Avg Prompt = Prompt Tokens`（界面的小数显示可能存在舍入误差）。`Valid Tokens` 是缓存命中率的分母，和 Prompt Tokens 是不同含义，因此两者不要求相等。
+
+`Waiting` 和 `Running` 是每次刷新时读取的瞬时 Gauge，不参与 `T/W` 窗口差分，也不会计算平均、最大或最小值；`Ctrl+C` 会话汇总和 HTML 表格展示最后一次成功采样值。若 vLLM 未暴露这两个指标或指标无法安全归属到单个 Engine，显示 `N/A`。
 
 如果某个 Engine 没有 External Prefix Cache 指标，端到端公式不成立，该行会显示 `N/A` / `--`，不会误报为 100%。
 
@@ -84,6 +88,8 @@ columns:
   prefix_hit: on
   external_hit: on
   e2e_hit: on
+  waiting: on
+  running: on
   npu_load: on
 
 charts:
