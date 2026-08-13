@@ -3,6 +3,8 @@ import os
 import threading
 import time
 import unittest
+from contextlib import redirect_stderr
+from io import StringIO
 from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -22,6 +24,7 @@ from collect_e2e_hit_rate.distributed_npu_monitor.common import (
 )
 from collect_e2e_hit_rate.distributed_npu_monitor.server import (
     ClusterStore,
+    build_parser as build_server_parser,
     build_engine_layout,
     create_server,
     render_prometheus_metrics,
@@ -54,6 +57,16 @@ class TestAgentDefaults(unittest.TestCase):
             detect_node_ip("http://127.0.0.1:9108"),
             "127.0.0.1",
         )
+
+
+class TestServerDefaults(unittest.TestCase):
+    def test_watch_flags_are_removed(self):
+        parser = build_server_parser()
+        for option in ("--watch", "--no-watch"):
+            with self.subTest(option=option), redirect_stderr(StringIO()):
+                with self.assertRaises(SystemExit):
+                    parser.parse_args([option])
+
 
 class TestAgentMetrics(unittest.TestCase):
     METRICS = """

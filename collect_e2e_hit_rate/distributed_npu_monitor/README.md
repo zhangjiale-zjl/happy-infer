@@ -4,7 +4,7 @@
 
 - 主节点从已有 Proxy `--config` 中解析 `--prefiller-hosts/--prefiller-ports`，得到每个 IP 上的 Engine 及其顺序；
 - 每个计算节点的 Agent 每 5 秒采集一次本节点各 Engine 的 `/metrics`，同时执行本机 `npu-smi info`，将累计 metrics、当前 `Waiting` / `Running` 队列深度、`/metrics` 中的 Engine ID（例如 `Engine0`、`Engine1`）和每个 NPU 逻辑设备（Die）的 `AICore(%)` 一次上报；
-- Master 下发当前节点在 Proxy 配置中的 Engine 端口、接收 Agent 样本并提供快照；使用 `--metrics-source agent` 时，主节点不再直接请求远端 Engine；
+- Master 下发当前节点在 Proxy 配置中的 Engine 端口、接收 Agent 样本并提供快照；`--metrics-source` 只决定 Engine `/metrics` 的采集位置，不影响始终由 Agent 上报的 NPU 数据；使用 `agent` 时，主节点不再直接请求远端 Engine；
 - Collector 自动用“该 IP 的 NPU 逻辑设备数 ÷ 该 IP 的 Engine 数量”计算每个 Engine 的设备数；
 - Engine 按 Proxy 配置顺序、NPU 按全局 Device/Die ID 升序连续映射，无需用户指定数量；
 - 仅使用 Python 标准库，不接入 Prometheus。
@@ -19,7 +19,7 @@ python collect_e2e_hit_rate/collect_e2e_hit_rate.py \
   --npu-master
 ```
 
-Master 与 collect 保持为两个独立文件和进程，默认监听 `0.0.0.0:9108`。`metrics_source=master`（默认）时，collect 直接拉取 Proxy 配置中的 Engine `/metrics`，并从 Master 获取 NPU 快照；`metrics_source=agent` 时，collect 只读取 Agent 上报到 Master 的快照。终端中每个命中率 Engine 行显示命中率和远端 NPU Devices、AICore Now/Avg/Min/Max；`Ctrl+C` 后始终输出会话汇总，只有显式开启 `--html-report` 才会写入 JSONL 并生成包含 NPU 折线的 HTML 报告。
+Master 与 collect 保持为两个独立文件和进程，默认监听 `0.0.0.0:9108`。`metrics_source=master`（默认）时，collect 直接拉取 Proxy 配置中的每个 Engine `/metrics`，Master 快照只提供 Agent 上报的 NPU；`metrics_source=agent` 时，每台 Agent 在本机拉取所属 Engine `/metrics` 并连同 NPU 上报，collect 只读取 Master 快照且不访问远端 Engine。终端中每个命中率 Engine 行显示命中率和远端 NPU Devices、AICore Now/Avg/Min/Max；`Ctrl+C` 后始终输出会话汇总，只有显式开启 `--html-report` 才会写入 JSONL 并生成包含 NPU 折线的 HTML 报告。
 
 8 个计算节点各自无参数启动 Agent：
 
@@ -50,9 +50,10 @@ python collect_e2e_hit_rate/distributed_npu_agent.py
 
 ```bash
 python collect_e2e_hit_rate/distributed_npu_server.py \
-  --config ./start_proxy.sh \
-  --watch
+  --config ./start_proxy.sh
 ```
+
+独立 Master 始终同时启动终端看板和 HTTP Collector；不需要额外的启动开关。
 ## 自动映射规则
 
 Proxy 配置已经提供 Engine endpoint，例如：
@@ -97,13 +98,13 @@ Updated: 2026-07-30 20:45:00  Window: 10s  Refresh: 5s  Nodes: 8/8
 
 | 进程 | 参数 | 默认值 | 说明 |
 |---|---|---:|---|
-| collect | `--npu-master` | 关闭 | 在默认命中率看板内拉起 Master；NPU 数据来自各节点 Agent，cache metrics 来源由 `--metrics-source` 决定 |
+| collect | `--npu-master` | 关闭 | 在默认命中率看板内拉起 Master；NPU 始终来自各节点 Agent，Engine metrics 的采集位置由 `--metrics-source` 决定 |
+| collect | `--metrics-source` | `master` | 仅决定命中率、Prompt、Waiting/Running 的来源：`master` 为 collect 直连各 Engine `/metrics`；`agent` 为 Agent 本机采集后报 Master，collect 不访问远端 Engine（需 `--npu-master`） |
 | collect | `--npu-master-listen` | `0.0.0.0` | Agent 上报监听地址 |
 | collect | `--npu-master-port` | `9108` | Agent 上报端口 |
 | Collector | `--config` | 无 | 现有 Proxy 启动命令或 JSON 配置 |
-| Collector | `--watch` | 关闭 | 启用终端实时刷新 |
-| Collector | `--window` | `10s` | Avg/Min/Max 统计窗口 |
-| Collector | `--refresh` | `5s` | 终端和内置状态页刷新间隔 |
+| Collector | `--window` | `10s` | 独立 Master 中 NPU Load Avg/Min/Max 的滚动统计范围；不作用于 Waiting/Running 瞬时值 |
+| Collector | `--refresh` | `5s` | 独立 Master 的终端和内置状态页刷新周期；不会改变 Agent 的 `--interval` |
 | Collector | `--stale-after` | `15s` | 超时未上报则标记 `STALE` |
 | Collector | `--retention` | `1h` | 主节点内存中的过程样本保留时间 |
 | Agent | `--server` | `http://happy-infer-master:9108` | Collector 地址，也可用 `HAPPY_INFER_NPU_SERVER` 设置 |
@@ -125,8 +126,8 @@ Master 还提供 `GET /api/v1/agent-config?node_ip=...`、`GET /api/v1/snapshot?
 
 collect_e2e_hit_rate.py --npu-master 支持两种缓存 metrics 来源：
 
-- --metrics-source master（默认）：主节点直接抓取 --config 中的 Engine /metrics；这保留了原来的主节点收集方式。
-- --metrics-source agent：每台 Agent 仅收集本节点的 Engine /metrics 与 npu-smi info，Master 只接收和展示；适合不希望主节点访问远端 Engine 的网络拓扑。
+- --metrics-source master（默认）：collect 主进程直接抓取 --config 中每个 Engine 的 /metrics；NPU 仍由 Agent 上报到 Master。这保留了原来的主节点收集方式。
+- --metrics-source agent：每台 Agent 在本机收集所属 Engine 的 /metrics 与 npu-smi info 并上报；Master 只接收和展示，collect 不访问远端 Engine。适合主节点无法或不希望访问远端 Engine 的网络拓扑。
 
 两种方式都保留独立的 distributed_npu_agent.py 和 distributed_npu_server.py 文件，也不改变 NPU 采集协议。可把窗口、刷新周期、列显隐/顺序、HTML 图表显隐和 metrics 来源放进零依赖 JSON/YAML 配置：
 

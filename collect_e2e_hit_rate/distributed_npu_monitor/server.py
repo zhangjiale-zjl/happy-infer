@@ -1012,11 +1012,6 @@ def build_parser():
         "--stale-after", type=duration_argument, default=15.0, help="Agent stale threshold, default 15s"
     )
     parser.add_argument(
-        "--watch",
-        action="store_true",
-        help="refresh an npu-smi-style terminal dashboard while serving HTTP",
-    )
-    parser.add_argument(
         "--window", type=duration_argument, default=10.0, help="statistics window, default 10s"
     )
     parser.add_argument(
@@ -1079,22 +1074,14 @@ def main():
         flush=True,
     )
     print("Dashboard: /  JSON: /api/v1/snapshot", flush=True)
-    if args.watch:
-        return run_watch_server(
-            server,
-            store,
-            listen=args.listen,
-            port=args.port,
-            window_seconds=args.window,
-            refresh_seconds=args.refresh,
-        )
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print("\nStopping Collector...", flush=True)
-    finally:
-        server.server_close()
-    return 0
+    return run_watch_server(
+        server,
+        store,
+        listen=args.listen,
+        port=args.port,
+        window_seconds=args.window,
+        refresh_seconds=args.refresh,
+    )
 
 
 if __name__ == "__main__":

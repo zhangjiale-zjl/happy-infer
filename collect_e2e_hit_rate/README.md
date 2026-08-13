@@ -2,7 +2,7 @@
 
 `collect_e2e_hit_rate.py` 默认以实时终端看板运行：持续聚合各 Engine 的 `/metrics`，展示累计值和滚动时间窗口值。按 `Ctrl+C` 后会输出本次会话汇总，统计区间为“第一个成功采样点到最后一个成功采样点”。
 
-默认窗口为 `10s`，默认刷新间隔为 `5s`。`--watch` 仍可传入以兼容旧命令，但不再是必需参数。
+默认窗口为 `10s`，默认刷新间隔为 `5s`。
 
 实时看板的窗口统计和 `Ctrl+C` 会话汇总是默认的统计方式。
 
@@ -115,7 +115,7 @@ python collect_e2e_hit_rate.py \
 
 ## 分布式 NPU 监控
 
-主节点由 `collect_e2e_hit_rate.py --npu-master` 启动 Master 子进程；各计算节点运行独立的 `distributed_npu_agent.py`，本地采集 NPU 和（在 agent 模式下）本节点 Engine metrics。两个文件与进程保持独立。
+主节点由 `collect_e2e_hit_rate.py --npu-master` 启动 Master 子进程；各计算节点运行独立的 `distributed_npu_agent.py`，在本机采集 NPU。`--metrics-source` 仅决定命中率、Prompt、Waiting/Running 等 Engine `/metrics` 由主节点直连采集，还是由 Agent 本机采集并上报；它不影响 NPU 数据来源。两个文件与进程保持独立。
 
 ```bash
 # 主节点：默认看板 + Master
@@ -133,10 +133,10 @@ python collect_e2e_hit_rate.py \
 python distributed_npu_agent.py
 ```
 
-`metrics_source` 支持两种兼容模式：
+`metrics_source` 仅决定看板中命中率、Prompt、Waiting/Running 等 Engine metrics 的来源：
 
-- `master`（默认）：主节点直接读取 Proxy 配置中所有 Engine 的 `/metrics`；Master 接收 Agent 的 NPU 数据。
-- `agent`：每个 Agent 在本地读取所属 Engine 的 `/metrics` 和 `npu-smi info`，Master 只接收、保存并展示数据；需要同时使用 `--npu-master`。
+- `master`（默认）：`collect` 主进程直接请求 Proxy 配置中每个 Engine 的 `/metrics`；Master 快照只用于获取 Agent 上报的 NPU 数据。
+- `agent`：每个 Agent 在本机请求所属 Engine 的 `/metrics`，并和 `npu-smi info` 一起上报；`collect` 只读取 Master 快照，不会访问远端 Engine。需要同时使用 `--npu-master`。
 
 默认 Master 地址是 `http://happy-infer-master:9108`。确保各 Agent 通过 DNS 或 `/etc/hosts` 能解析该主机名；也可通过 `HAPPY_INFER_NPU_SERVER` 或 `--server` 覆盖。完整部署和自动分卡规则见 [distributed_npu_monitor/README.md](distributed_npu_monitor/README.md)。
 
@@ -152,16 +152,17 @@ curl http://<master-ip>:9108/metrics
 
 ## 参数摘要
 
-| 参数 | 默认值 | 说明 |
-| --- | --- | --- |
-| `-H` / `-p` | `localhost` / `8000` | 单个 vLLM metrics 端点 |
-| `-e` / `--endpoint` | 无 | 可重复指定 `HOST:PORT` |
-| `--config` | 无 | Proxy 启动命令或 JSON endpoint 配置 |
-| `--watch` | 已默认开启 | 兼容旧命令的无害别名 |
-| `--window` / `--refresh` | `10s` / `5s` | 滚动统计窗口和刷新周期 |
-| `--dashboard-config` | 无 | JSON / YAML 看板配置 |
-| `--html-report` | 关闭 | 在 Ctrl+C 时生成 JSONL 和 HTML |
-| `--report-dir` | `hit_rate_reports` | 可选 HTML / JSONL 产物目录 |
-| `--npu-load` | 关闭 | 本机 NPU AICore 计算负载 |
-| `--npu-master` | 关闭 | 启动分布式 Master 并合并 NPU 数据 |
-| `--metrics-source` | `master` | `master` 或 `agent` 的 metrics 收集模式 |
+| 参数                       | 默认值                  | 说明                                                                                                                                     |
+| ------------------------ | -------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `-H`                     | `localhost`          | 单个 vLLM metrics 端点的主机地址；使用 `--endpoint` 或 `--config` 指定端点时忽略                                                               |
+| `-p`                     | `8000`               | 单个 vLLM metrics 端点的端口；使用 `--endpoint` 或 `--config` 指定端点时忽略                                                                 |
+| `-e` / `--endpoint`      | 无                    | 可重复指定 `HOST:PORT`                                                                                                                      |
+| `--config`               | 无                    | Proxy 启动命令或 JSON endpoint 配置                                                                                                           |
+| `--window`               | `10s`                | 命中率 `T/W` 的滚动统计范围；启用 NPU 时，也用于 NPU Load Avg/Min/Max 的统计范围                                                              |
+| `--refresh`              | `5s`                 | collect 终端刷新、Engine metrics 拉取和 HTML 过程样本记录周期；不会改变 Agent 自己的 `--interval`                                             |
+| `--dashboard-config`     | 无                    | JSON / YAML 看板配置                                                                                                                       |
+| `--html-report`          | 关闭                   | 在 Ctrl+C 时生成 JSONL 和 HTML                                                                                                              |
+| `--report-dir`           | `hit_rate_reports`   | 可选 HTML / JSONL 产物目录                                                                                                                   |
+| `--npu-load`             | 关闭                   | 本机 NPU AICore 计算负载                                                                                                                     |
+| `--npu-master`           | 关闭                   | 启动本地 Master；各节点 Agent 上报 NPU 数据。Engine metrics 的来源由 `--metrics-source` 决定                                                              |
+| `--metrics-source`       | `master`             | 仅决定命中率、Prompt、Waiting/Running 的来源：`master` 为主节点直连每个 Engine `/metrics`；`agent` 为 Agent 本机采集后上报 Master，主节点不访问远端 Engine（需 `--npu-master`） |

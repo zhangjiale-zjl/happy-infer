@@ -2904,12 +2904,6 @@ def build_parser():
         help='读取 JSON 中的 IP/Port，或从 Proxy 启动命令解析 P 实例',
     )
     parser.add_argument(
-        "--watch",
-        action="store_true",
-        default=True,
-        help="terminal dashboard mode (enabled by default; retained for command compatibility)",
-    )
-    parser.add_argument(
         "--dashboard-config",
         type=Path,
         metavar="FILE",

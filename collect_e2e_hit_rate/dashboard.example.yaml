@@ -1,17 +1,18 @@
-# Happy Infer --watch 仪表盘配置示例。
+# Happy Infer 实时仪表盘配置示例。
 # columns 内键的书写顺序，决定 Engine 固定首列之后的终端、会话汇总和 HTML 表格列顺序；
 # charts 内键的书写顺序，决定 HTML 图表的展示顺序。
 # columns/charts 小节存在时：仅 value 为 on 的字段展示；off 和未列出的字段均隐藏。
 
-# 缓存 metrics 的收集来源：
-# master：主节点直接拉取配置中所有 Engine 的 /metrics（默认，兼容旧模式）。
-# agent：各节点 Agent 在本机拉取 /metrics 后上报给 Master；需要同时使用 --npu-master。
+# 命中率、Prompt、Waiting/Running 等 Engine metrics 的收集来源；不影响 NPU，NPU 始终由 Agent 上报：
+# master：collect 主进程直接拉取配置中每个 Engine 的 /metrics（默认）；Master 快照只用于 NPU。
+# agent：各节点 Agent 在本机拉取所属 Engine 的 /metrics 后上报给 Master；collect 只读 Master 快照，不访问远端 Engine；需要同时使用 --npu-master。
 metrics_source: master
 
-# 命中率与 NPU Avg/Min/Max 的滚动统计窗口。
+# 命中率 T/W 的滚动统计范围；启用 NPU 时，也用于 NPU Load Avg/Min/Max 的统计范围。
 window: 10s
 
-# 终端刷新、Agent/Master 页面刷新与过程样本记录的间隔；不得大于 window。
+# collect 终端刷新、Engine metrics 拉取和 HTML 过程样本记录的周期；不得大于 window。
+# 使用 --npu-master 时会同步设置 Master 的终端刷新周期；不会改变 Agent 自己的 --interval。
 refresh: 5s
 
 # 是否在 Ctrl+C 后生成 JSONL 过程数据和 HTML 折线报告；默认关闭，只保留终端会话汇总。

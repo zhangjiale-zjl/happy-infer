@@ -349,19 +349,19 @@ class TestMultipleEndpoints(unittest.TestCase):
 
     def test_dashboard_is_the_default_execution_mode(self):
         args = build_parser().parse_args([])
-        self.assertTrue(args.watch)
         self.assertIsNone(args.window)
         self.assertIsNone(args.refresh)
         self.assertIsNone(args.report_dir)
         self.assertIsNone(args.html_report)
 
-    def test_legacy_incremental_options_are_removed(self):
+    def test_removed_cli_options_are_rejected(self):
         for argv in (
             ("--inc",),
             ("--incremental",),
             ("--cache-file", "cache.json"),
             ("--reset",),
             ("--reset-cache",),
+            ("--watch",),
         ):
             with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit):
@@ -494,7 +494,6 @@ class TestMultipleEndpoints(unittest.TestCase):
         args = build_parser().parse_args([
             "--config",
             "start_proxy.sh",
-            "--watch",
             "--npu-master",
         ])
         self.assertTrue(args.npu_master)
