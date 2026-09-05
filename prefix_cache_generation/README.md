@@ -9,7 +9,9 @@
 
 ## 依赖
 
-脚本使用 `transformers.AutoTokenizer` 加载 tokenizer。请确保环境中安装了 transformers 及模型 tokenizer 需要的依赖，并让 `--tokenizer-dir` 指向完整 tokenizer 目录。
+脚本只依赖 Transformers。用户只需通过 `--tokenizer-dir` 指定模型或 tokenizer 目录，不需要了解或指定模型类型、tokenizer class 或底层 backend。
+
+脚本首先让 `AutoTokenizer` 根据目录配置自动选择实现；若当前 Transformers 版本尚未识别新配置，则自动使用通用 fast tokenizer backend 加载目录中的 `tokenizer.json`；最后为旧模型保留 slow tokenizer 支持。整个选择过程对用户透明。
 
 ## 基本用法
 

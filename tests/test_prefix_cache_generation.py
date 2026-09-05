@@ -147,17 +147,59 @@ def test_progress_output_uses_compact_number_format():
     assert "剩余= " not in output
     assert "速度= " not in output
 
-def test_load_tokenizer_requires_transformers_auto_tokenizer():
+def test_load_tokenizer_falls_back_to_local_tokenizer_json(tmp_path):
+    tokenizer_file = tmp_path / "tokenizer.json"
+    tokenizer_file.write_text("{}", encoding="utf-8")
+
+    class BrokenAutoTokenizer:
+        @classmethod
+        def from_pretrained(cls, *args, **kwargs):
+            raise ValueError("unsupported tokenizer configuration")
+
+    class FakeTokenizersBackend:
+        @classmethod
+        def from_pretrained(cls, tokenizer_dir, **kwargs):
+            instance = cls()
+            instance.tokenizer_dir = tokenizer_dir
+            instance.kwargs = kwargs
+            return instance
+
+    old_auto = fake_transformers.AutoTokenizer
+    old_backend = getattr(fake_transformers, "TokenizersBackend", None)
+    fake_transformers.AutoTokenizer = BrokenAutoTokenizer
+    fake_transformers.TokenizersBackend = FakeTokenizersBackend
     try:
-        gen.load_tokenizer("/fake/model")
-    except RuntimeError as exc:
-        message = str(exc)
-    else:
-        raise AssertionError("load_tokenizer should fail when AutoTokenizer cannot load")
+        tokenizer = gen.load_tokenizer(str(tmp_path))
+    finally:
+        fake_transformers.AutoTokenizer = old_auto
+        if old_backend is None:
+            del fake_transformers.TokenizersBackend
+        else:
+            fake_transformers.TokenizersBackend = old_backend
+
+    assert tokenizer.tokenizer_dir == str(tmp_path)
+    assert tokenizer.kwargs == {"trust_remote_code": True}
+
+
+def test_load_tokenizer_reports_all_supported_loading_paths(tmp_path):
+    old_backend = getattr(fake_transformers, "TokenizersBackend", None)
+    fake_transformers.TokenizersBackend = object
+    try:
+        try:
+            gen.load_tokenizer(str(tmp_path))
+        except RuntimeError as exc:
+            message = str(exc)
+        else:
+            raise AssertionError("load_tokenizer should fail without model config or tokenizer.json")
+    finally:
+        if old_backend is None:
+            del fake_transformers.TokenizersBackend
+        else:
+            fake_transformers.TokenizersBackend = old_backend
 
     assert "AutoTokenizer" in message
-    assert "tokenizer.json" not in message
-    assert "tokenizers" not in message
+    assert "TokenizersBackend" in message
+    assert "tokenizer.json" in message
 
 if __name__ == "__main__":
     test_model_name_from_path()
@@ -166,4 +208,3 @@ if __name__ == "__main__":
     test_parallel_generation_matches_original_single_thread_random_order()
     test_gen_type_controls_jsonl_format()
     test_progress_output_uses_compact_number_format()
-    test_load_tokenizer_requires_transformers_auto_tokenizer()

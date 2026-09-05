@@ -66,24 +66,52 @@ def model_name_from_path(path: str) -> str:
 
 def load_tokenizer(tokenizer_dir: str):
     errors = []
+    auto_tokenizer_cls = None
     try:
         from transformers import AutoTokenizer
     except Exception as exc:
         errors.append(f"transformers import: {type(exc).__name__}: {exc}")
     else:
-        for use_fast in (True, False):
-            try:
-                return AutoTokenizer.from_pretrained(
-                    tokenizer_dir,
-                    use_fast=use_fast,
-                    trust_remote_code=True,
-                )
-            except Exception as exc:
-                errors.append(f"AutoTokenizer(use_fast={use_fast}): {type(exc).__name__}: {exc}")
+        auto_tokenizer_cls = AutoTokenizer
+        try:
+            return AutoTokenizer.from_pretrained(
+                tokenizer_dir,
+                use_fast=True,
+                trust_remote_code=True,
+            )
+        except Exception as exc:
+            errors.append(f"AutoTokenizer(use_fast=True): {type(exc).__name__}: {exc}")
+
+    # A self-contained tokenizer.json can be loaded without the Transformers
+    # release knowing the model family that produced it. The serialized backend
+    # preserves the model's normalizer, pre-tokenizer, vocabulary, and decoder.
+    try:
+        try:
+            from transformers import TokenizersBackend
+        except ImportError:
+            from transformers import PreTrainedTokenizerFast as TokenizersBackend
+        return TokenizersBackend.from_pretrained(
+            tokenizer_dir,
+            trust_remote_code=True,
+        )
+    except Exception as exc:
+        errors.append(f"TokenizersBackend: {type(exc).__name__}: {exc}")
+
+    # Preserve support for legacy models that only provide a slow tokenizer.
+    if auto_tokenizer_cls is not None:
+        try:
+            return auto_tokenizer_cls.from_pretrained(
+                tokenizer_dir,
+                use_fast=False,
+                trust_remote_code=True,
+            )
+        except Exception as exc:
+            errors.append(f"AutoTokenizer(use_fast=False): {type(exc).__name__}: {exc}")
 
     raise RuntimeError(
-        "Failed to load tokenizer with transformers.AutoTokenizer. "
-        "Install/fix transformers and tokenizer dependencies, or pass a complete tokenizer directory.\n"
+        "Failed to load tokenizer with Transformers AutoTokenizer or TokenizersBackend. "
+        "Install/fix transformers and tokenizer dependencies, or pass a tokenizer directory "
+        "containing a usable tokenizer.json.\n"
         + "\n".join(errors)
     )
 
@@ -371,7 +399,12 @@ def main():
             "  vllm_bench files add suffix: *_prefix_vllm_bench.jsonl"
         ),
     )
-    parser.add_argument("--tokenizer-dir", type=str, default="/mnt/nfs/levis/DeepSeek-R1_w8a8_vllm")
+    parser.add_argument(
+        "--tokenizer-dir",
+        type=str,
+        required=True,
+        help="model or tokenizer directory understood by Transformers",
+    )
     parser.add_argument("--seed", type=int, default=202508167)
     parser.add_argument("--tokens", type=int, default=3500)
     parser.add_argument("--num_diff_prefix", type=int, default=10)
