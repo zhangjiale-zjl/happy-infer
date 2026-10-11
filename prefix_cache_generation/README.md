@@ -129,12 +129,14 @@ python prefix_cache_generation/prefix_cache_generation.py \
   --gen_type vllm_bench
 ```
 
-压测时使用带 `_vllm_bench` 后缀的文件：
+压测时使用带 `_vllm_bench` 后缀的实际请求文件，并显式指定服务模型名和 tokenizer：
 
 ```bash
 vllm bench serve \
   --backend openai \
-  --model <model_path_or_model_id> \
+  --model /models/MiniMax-M2.5-w8a8-QuaRot/ \
+  --served-model-name <served_model_name> \
+  --tokenizer /models/MiniMax-M2.5-w8a8-QuaRot/ \
   --host 127.0.0.1 \
   --port 8000 \
   --endpoint /v1/completions \
@@ -149,6 +151,24 @@ vllm bench serve \
   --save-result \
   --save-detailed
 ```
+
+模型参数的含义：
+
+| 参数 | 填写内容 |
+| --- | --- |
+| `--model` | 模型目录或模型 ID。 |
+| `--served-model-name` | 请求 JSON 中的 `model` 字段，必须与服务端启动时的 `--served-model-name` 一致，也可通过 `GET /v1/models` 返回的 `data[].id` 确认。 |
+| `--tokenizer` | 压测客户端可访问的 tokenizer 目录或模型 ID，与生成数据集时的 `--tokenizer-dir` 使用同一 tokenizer。 |
+
+例如，服务端使用 `--served-model-name dsv4`，模型目录为 `/home/weights/DeepSeek-V4-Flash-w8a8-mtp` 时，压测参数填写为：
+
+```bash
+  --model /home/weights/DeepSeek-V4-Flash-w8a8-mtp \
+  --served-model-name dsv4 \
+  --tokenizer /home/weights/DeepSeek-V4-Flash-w8a8-mtp \
+```
+
+此时请求中的模型名为 `dsv4`，客户端从指定目录加载 tokenizer。模型名不匹配时，服务端可返回 HTTP 404；排查时检查响应正文中的模型错误信息。
 
 `--disable-shuffle` 用来保持脚本生成的复用顺序；`--skip-chat-template` 用来避免 benchmark 客户端额外改写 prompt。
 
