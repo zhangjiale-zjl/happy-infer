@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="332" viewBox="0 0 1080 332" role="img" aria-labelledby="title desc">
+  <title id="title">Kimi-K3 在 TP8 下以 512 为对齐单位，实际块长为 1,024 个 token</title>
+  <desc id="desc">单层单卡的 KDA 状态占 814,080 字节，至少需要 707 行 MLA 的空间。向上取到 512 的整数倍后，一页容纳 1,024 行，KDA 页内有 365,568 字节填充。</desc>
+  <style>
+    text { font: 20px "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif; fill: #172e44; }
+    .title { font-size: 26px; font-weight: 700; }
+    .label { font-size: 19px; font-weight: 600; }
+    .note { font-size: 17px; fill: #455e76; }
+    .teal { fill: #006855; }
+    .blue { fill: #174f9c; }
+    .amber { fill: #8b4806; }
+    .muted { fill: #5d7084; }
+    .num { font-family: Consolas, "DejaVu Sans Mono", monospace; font-weight: 700; }
+  </style>
+  <rect width="1080" height="332" fill="#ffffff"/>
+  <rect x="1" y="1" width="1078" height="330" rx="16" fill="none" stroke="#ccd8e4" stroke-width="2"/>
+  <text x="32" y="45" class="title">Kimi-K3 · TP8　启动块长 512，实际块长 1,024</text>
+  <text x="32" y="81" class="note">每行 MLA 占 1,152 B。单层单卡的 KDA 状态需要 814,080 B，至少占用 707 行的空间。</text>
+  <g text-anchor="middle">
+    <text x="60" y="130" class="note">0</text>
+    <text x="540" y="130" class="label">512</text>
+    <text x="722.5" y="130" class="label amber">至少 707 行</text>
+    <text x="1019" y="130" class="label blue">1,024</text>
+  </g>
+  <rect x="60" y="146" width="960" height="64" rx="7" fill="#c8dfff"/>
+  <path d="M67 146H722.5V210H67Q60 210 60 203V153Q60 146 67 146Z" fill="#cef1e8"/>
+  <path d="M540 140V217" stroke="#44627b" stroke-dasharray="4 4" stroke-width="2"/>
+  <path d="M722.5 136V214" stroke="#a95502" stroke-width="2.5"/>
+  <g text-anchor="middle">
+    <text x="300" y="185" class="label teal">KDA 状态　814,080 B</text>
+    <text x="871" y="185" class="label blue">页内填充　365,568 B</text>
+    <path d="M60 220V230H536V220 M544 220V230H1020V220" fill="none" stroke="#798fa4" stroke-width="1.8"/>
+    <text x="300" y="255" class="note">第一个对齐单位 · 512 行</text>
+    <text x="780" y="255" class="note">第二个对齐单位 · 512 行</text>
+  </g>
+  <rect x="32" y="274" width="1016" height="42" rx="7" fill="#eef3f8"/>
+  <text x="540" y="302" text-anchor="middle" class="label">一页需要 2 × 512 = 1,024 行，容量为 1,024 × 1,152 B = 1,179,648 B</text>
+</svg>

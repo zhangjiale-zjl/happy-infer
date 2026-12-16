@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="493" viewBox="0 0 1080 493" role="img" aria-labelledby="title desc">
+  <title id="title">全历史 KV 的有效数据量线性增长，一份当前状态大小固定</title>
+  <desc id="desc">单条请求在一次前向中完成 Prefill，T ≤ max-num-batched-tokens。横轴为已处理的 token 数 T，纵轴为单条请求的有效数据量。每个 token 增加 r 字节的历史 KV，一份当前状态固定占 s 字节。两条线在 T 等于 s 除以 r 时相交。</desc>
+  <style>
+    text { font: 20px "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif; fill: #172e44; }
+    .title { font-size: 26px; font-weight: 700; }
+    .label { font-size: 19px; font-weight: 600; }
+    .note { font-size: 17px; fill: #455e76; }
+    .teal { fill: #006855; }
+    .blue { fill: #174f9c; }
+    .amber { fill: #8b4806; }
+    .muted { fill: #5d7084; }
+    .num { font-family: Consolas, "DejaVu Sans Mono", monospace; font-weight: 700; }
+  </style>
+  <rect width="1080" height="493" fill="#ffffff"/>
+  <rect x="1" y="1" width="1078" height="491" rx="16" fill="none" stroke="#ccd8e4" stroke-width="2"/>
+  <text x="32" y="44" class="title">全历史 KV 的有效数据量线性增长，一份当前状态大小固定</text>
+  <text x="32" y="79" class="note">单条请求在一次前向中完成 Prefill，T ≤ max-num-batched-tokens。图中不计尾块空余空间和历史快照。</text>
+  <text x="32" y="125" class="label">有效数据量（字节）</text>
+  <g fill="none" stroke="#d9e3ed" stroke-width="1.5">
+    <path d="M100 339H820 M100 189H820"/>
+    <path d="M280 114V414 M640 114V414 M820 114V414" stroke-dasharray="4 6"/>
+  </g>
+  <path d="M100 136V414H833" fill="none" stroke="#5b7085" stroke-width="2"/>
+  <text x="79" y="271" text-anchor="end" class="num teal">s</text>
+  <text x="100" y="447" text-anchor="middle" class="note">0</text>
+  <text x="460" y="447" text-anchor="middle" class="label amber">s ÷ r</text>
+  <text x="831" y="462" text-anchor="end" class="label">已处理的 token 数 T</text>
+  <path d="M100 264H820" fill="none" stroke="#007964" stroke-width="5" stroke-linecap="round"/>
+  <path d="M100 414L820 114" fill="none" stroke="#2166bd" stroke-width="5" stroke-linecap="round"/>
+  <g fill="#2166bd" stroke="#fff" stroke-width="2">
+    <circle cx="280" cy="339" r="6.5"/>
+    <circle cx="640" cy="189" r="6.5"/>
+    <circle cx="820" cy="114" r="6.5"/>
+  </g>
+  <g transform="translate(844 0)">
+    <text y="121" class="label blue">Token 级 · 全历史 KV</text>
+    <text y="150" class="note blue">有效数据 T × r 字节</text>
+    <text y="177" class="note blue">每个 token 新增 r 字节</text>
+    <text y="271" class="label teal">State 级 · 当前状态</text>
+    <text y="300" class="note teal">固定占用 s 字节</text>
+  </g>
+  <path d="M460 264V414" fill="none" stroke="#9e590c" stroke-width="1.75" stroke-dasharray="6 6"/>
+  <path d="M460 264L414 202H376" fill="none" stroke="#9e590c" stroke-width="1.75"/>
+  <circle cx="460" cy="264" r="7" fill="#ad5b0d" stroke="#fff" stroke-width="2.5"/>
+  <rect x="138" y="158" width="260" height="71" rx="9" fill="#fff2df"/>
+  <text x="268" y="186" text-anchor="middle" class="label amber">两部分有效数据量相等</text>
+  <text x="268" y="212" text-anchor="middle" class="note amber">交点随模型和缓存精度变化</text>
+</svg>

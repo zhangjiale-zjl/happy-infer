@@ -1,0 +1,88 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="440" viewBox="0 0 1080 440" role="img" aria-labelledby="title desc">
+  <title id="title">max-num-batched-tokens 如何影响一条 16K 请求的 KDA 快照位置</title>
+  <desc id="desc">一条请求独占批次，MLA 始终写入 16 个完整块。max-num-batched-tokens 设为 16K 时只保存 S_16K，设为 8K 时保存 S_8K 和 S_16K，设为 4K 时保存 S_4K、S_8K、S_12K 和 S_16K。</desc>
+  <style>
+    text { font: 20px "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif; fill: #172e44; }
+    .title { font-size: 26px; font-weight: 700; }
+    .label { font-size: 19px; font-weight: 600; }
+    .note { font-size: 17px; fill: #455e76; }
+    .teal { fill: #006855; }
+    .blue { fill: #174f9c; }
+    .param { font: 700 18px Consolas, "DejaVu Sans Mono", monospace; }
+    .muted { fill: #5d7084; }
+    .num { font-family: Consolas, "DejaVu Sans Mono", monospace; font-weight: 700; }
+  </style>
+  <rect width="1080" height="440" fill="#ffffff"/>
+  <rect x="1" y="1" width="1078" height="438" rx="16" fill="none" stroke="#ccd8e4" stroke-width="2"/>
+  <text x="32" y="45" class="title">同一条 16K 请求，MLA 占 16 个块，KDA 保存几份快照？</text>
+  <text x="32" y="80" class="note">单请求独占批次，采用 align 模式。每个蓝格是 1K 的 KV 块，每段绿条表示一次前向，圆点标出快照位置。</text>
+  <g text-anchor="middle">
+    <text x="146" y="123" class="note">已处理的 token 数</text>
+    <text x="288" y="123" class="label muted">0</text>
+    <text x="448" y="123" class="label muted">4K</text>
+    <text x="608" y="123" class="label teal">8K</text>
+    <text x="768" y="123" class="label muted">12K</text>
+    <text x="928" y="123" class="label muted">16K</text>
+    <text x="146" y="165" class="label blue">MLA 历史 KV</text>
+    <text x="994" y="165" class="label blue">16 块</text>
+  </g>
+  <g fill="#dceaff" stroke="#86ade3">
+    <rect x="288" y="139" width="38" height="38" rx="4"/>
+    <rect x="328" y="139" width="38" height="38" rx="4"/>
+    <rect x="368" y="139" width="38" height="38" rx="4"/>
+    <rect x="408" y="139" width="38" height="38" rx="4"/>
+    <rect x="448" y="139" width="38" height="38" rx="4"/>
+    <rect x="488" y="139" width="38" height="38" rx="4"/>
+    <rect x="528" y="139" width="38" height="38" rx="4"/>
+    <rect x="568" y="139" width="38" height="38" rx="4"/>
+    <rect x="608" y="139" width="38" height="38" rx="4"/>
+    <rect x="648" y="139" width="38" height="38" rx="4"/>
+    <rect x="688" y="139" width="38" height="38" rx="4"/>
+    <rect x="728" y="139" width="38" height="38" rx="4"/>
+    <rect x="768" y="139" width="38" height="38" rx="4"/>
+    <rect x="808" y="139" width="38" height="38" rx="4"/>
+    <rect x="848" y="139" width="38" height="38" rx="4"/>
+    <rect x="888" y="139" width="38" height="38" rx="4"/>
+  </g>
+  <rect x="22" y="192" width="1036" height="40" rx="6" fill="#f0f4f8"/>
+  <g text-anchor="middle">
+    <text x="146" y="218" class="param">max-num-batched-tokens</text>
+    <text x="608" y="218" class="label">KDA 快照位置</text>
+    <text x="994" y="218" class="label">入池份数</text>
+  </g>
+  <path d="M288 235V424 M448 235V424 M768 235V424 M928 235V424" stroke="#a7bacc" stroke-width="1.5" stroke-dasharray="5 5"/>
+  <path d="M608 235V424" stroke="#078776" stroke-dasharray="5 5" stroke-width="1.75"/>
+  <g transform="translate(0 265)" text-anchor="middle">
+    <text x="146" y="7" class="num">16K</text>
+    <rect x="288" y="-22" width="640" height="44" rx="6" fill="#d9f4ed"/>
+    <text x="608" y="6" class="num teal">S_16K</text>
+    <circle cx="928" r="9" fill="#007566" stroke="white" stroke-width="2"/>
+    <text x="994" y="7" class="label teal">1 份</text>
+  </g>
+  <g transform="translate(0 329)" text-anchor="middle">
+    <text x="146" y="7" class="num">8K</text>
+    <rect x="288" y="-22" width="320" height="44" rx="6" fill="#d9f4ed"/>
+    <text x="448" y="6" class="num teal">S_8K</text>
+    <circle cx="608" r="9" fill="#007566" stroke="white" stroke-width="2"/>
+    <rect x="618" y="-22" width="310" height="44" rx="6" fill="#d9f4ed"/>
+    <text x="773" y="6" class="num teal">S_16K</text>
+    <circle cx="928" r="9" fill="#007566" stroke="white" stroke-width="2"/>
+    <text x="994" y="7" class="label teal">2 份</text>
+  </g>
+  <g transform="translate(0 393)" text-anchor="middle">
+    <text x="146" y="7" class="num">4K</text>
+    <rect x="288" y="-22" width="160" height="44" rx="6" fill="#d9f4ed"/>
+    <text x="368" y="6" class="num teal">S_4K</text>
+    <circle cx="448" r="9" fill="#007566" stroke="white" stroke-width="2"/>
+    <rect x="458" y="-22" width="150" height="44" rx="6" fill="#d9f4ed"/>
+    <text x="533" y="6" class="num teal">S_8K</text>
+    <circle cx="608" r="9" fill="#007566" stroke="white" stroke-width="2"/>
+    <rect x="618" y="-22" width="150" height="44" rx="6" fill="#d9f4ed"/>
+    <text x="693" y="6" class="num teal">S_12K</text>
+    <circle cx="768" r="9" fill="#007566" stroke="white" stroke-width="2"/>
+    <rect x="778" y="-22" width="150" height="44" rx="6" fill="#d9f4ed"/>
+    <text x="853" y="6" class="num teal">S_16K</text>
+    <circle cx="928" r="9" fill="#007566" stroke="white" stroke-width="2"/>
+    <text x="994" y="7" class="label teal">4 份</text>
+  </g>
+</svg>

@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="413" viewBox="0 0 1080 413" role="img" aria-labelledby="title desc">
+  <title id="title">相同的 8K 前缀，为什么命中长度不同</title>
+  <desc id="desc">请求 A 的 16K 输入与请求 B 的前 8K 相同，B 在 8K 后有新的后缀。两种布局都有连续的 KV 数据，只有同时保存 S_8K 的布局能直接复用 8K。</desc>
+  <style>
+    text { font: 20px "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif; fill: #172e44; }
+    .title { font-size: 26px; font-weight: 700; }
+    .label { font-size: 19px; font-weight: 600; }
+    .note { font-size: 17px; fill: #455e76; }
+    .teal { fill: #006855; }
+    .blue { fill: #174f9c; }
+    .amber { fill: #8b4806; }
+    .muted { fill: #5d7084; }
+    .num { font-family: Consolas, "DejaVu Sans Mono", monospace; font-weight: 700; }
+  </style>
+  <rect width="1080" height="413" fill="#ffffff"/>
+  <rect x="1" y="1" width="1078" height="411" rx="16" fill="none" stroke="#ccd8e4" stroke-width="2"/>
+  <text x="32" y="45" class="title">请求 A 已缓存 16K，请求 B 共享前 8K 后接新内容</text>
+  <text x="32" y="78" class="note">两种情况下，全历史 KV 都覆盖 0–16K。实心圆表示可读取的状态快照，空心圆表示缺少快照。</text>
+  <g text-anchor="middle">
+    <text x="204" y="119" class="note">0</text>
+    <text x="524" y="119" class="label teal">8K</text>
+    <text x="844" y="119" class="note">16K</text>
+  </g>
+  <text x="32" y="165" class="label">请求 A</text>
+  <text x="32" y="219" class="label">请求 B</text>
+  <rect x="204" y="134" width="320" height="45" fill="#dceaff" rx="6"/>
+  <rect x="524" y="134" width="320" height="45" fill="#e9edf3" rx="6"/>
+  <rect x="204" y="188" width="320" height="45" fill="#dceaff" rx="6"/>
+  <rect x="524" y="188" width="165" height="45" fill="#fff1dc" rx="6"/>
+  <g text-anchor="middle">
+    <text x="364" y="164" class="label blue">相同前缀</text>
+    <text x="364" y="218" class="label blue">相同前缀</text>
+    <text x="684" y="164" class="label muted">A 的后缀</text>
+    <text x="606" y="218" class="label amber">B 的后缀</text>
+  </g>
+  <path d="M524 127 V388" stroke="#057765" stroke-width="2" stroke-dasharray="5 5"/>
+  <path d="M32 255 H1048" stroke="#cbd9e7"/>
+  <text x="32" y="302" class="label">只存 16K</text>
+  <text x="32" y="372" class="label">存 8K 和 16K</text>
+  <path d="M204 295 H844 M204 365 H844" stroke="#b8c8d8" stroke-width="4" stroke-linecap="round"/>
+  <path d="M204 365 H524" stroke="#00866f" stroke-width="5" stroke-linecap="round"/>
+  <circle cx="524" cy="295" r="10" stroke="#ad610c" stroke-width="3" fill="white"/>
+  <g fill="#00735f" stroke="#ffffff" stroke-width="2">
+    <circle cx="844" cy="295" r="11"/><circle cx="844" cy="365" r="11"/><circle cx="524" cy="365" r="11"/>
+  </g>
+  <text x="546" y="285" class="note amber">缺少 8K 状态</text>
+  <text x="546" y="355" class="note teal">从 8K 继续</text>
+  <rect x="895" y="271" width="151" height="48" fill="#fff1dc" rx="8"/>
+  <rect x="895" y="341" width="151" height="48" fill="#daf4ec" rx="8"/>
+  <g text-anchor="middle">
+    <text x="970" y="302" class="label amber">命中 0</text>
+    <text x="970" y="372" class="label teal">命中 8K</text>
+  </g>
+</svg>

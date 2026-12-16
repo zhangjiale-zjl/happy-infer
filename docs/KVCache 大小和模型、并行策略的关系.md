@@ -1,5 +1,7 @@
 # KV Cache 大小与模型、并行策略的关系
 
+混合模型需要分别计算按位置保留的 KV 和按序列维护的状态。两类缓存的存储粒度、检查点数量与命中条件见 [推理缓存的两种存储方式与前缀复用](推理缓存的两种存储方式与前缀复用.md)。
+
 ## 主流模型 KV Cache 大小计算公式
 
 ### GQA/MHA
@@ -93,7 +95,7 @@ active_state_bytes = kda_conv_state_bytes + kda_recurrent_state_bytes
 total_active_memory = reusable_mla_bytes + active_state_bytes
 ```
 
-`active_state_bytes` 按活跃序列分配，不能当成普通 KV block，也不能用“每 token 平均值”外推到任意上下文长度；单份状态大小由张量形状、精度和实际 TP/PCP 分片决定。
+`active_state_bytes` 按活跃序列分配，单份大小由张量形状、精度和实际 TP/PCP 分片决定。前缀缓存还需按保留的检查点份数计算历史状态。
 
 ### MiniMax MSA 稀疏注意力
 

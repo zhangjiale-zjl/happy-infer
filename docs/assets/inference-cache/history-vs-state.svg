@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="369" viewBox="0 0 1080 369" role="img" aria-labelledby="title desc">
+  <title id="title">同一条请求读入 A、B、C、D 时，两类缓存如何变化</title>
+  <desc id="desc">蓝色的历史 KV 依次从两条增长到四条。绿色的当前状态从 S_AB 更新到 S_ABC 和 S_ABCD，大小保持不变。想从 AB 恢复，需要当时的状态快照。</desc>
+  <style>
+    text { font: 20px "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif; fill: #172e44; }
+    .title { font-size: 26px; font-weight: 700; }
+    .label { font-size: 19px; font-weight: 600; }
+    .note { font-size: 17px; fill: #455e76; }
+    .teal { fill: #006855; }
+    .blue { fill: #174f9c; }
+    .amber { fill: #8b4806; }
+    .muted { fill: #5d7084; }
+    .num { font-family: Consolas, "DejaVu Sans Mono", monospace; font-weight: 700; }
+  </style>
+  <rect width="1080" height="369" fill="#ffffff"/>
+  <rect x="1" y="1" width="1078" height="367" rx="16" fill="none" stroke="#ccd8e4" stroke-width="2"/>
+  <text x="32" y="44" class="title">读入下一个 token 时，缓存里多了什么？</text>
+  <text x="32" y="81" class="note">蓝色表示保留完整历史的 KV，绿色表示当前状态。每一列展示同一条请求在该时刻的内容。</text>
+  <text x="32" y="180" class="label blue">Token 级</text>
+  <text x="32" y="206" class="note">追加记录</text>
+  <text x="32" y="258" class="label teal">State 级</text>
+  <text x="32" y="284" class="note">更新状态</text>
+  <g text-anchor="middle">
+    <g transform="translate(172 0)">
+      <text x="127" y="128" class="label">已读 AB</text>
+      <rect x="0" y="150" width="60" height="61" rx="6" fill="#dfedff"/>
+      <text x="30" y="188" class="label blue">KV A</text>
+      <rect x="64" y="150" width="60" height="61" rx="6" fill="#dfedff"/>
+      <text x="94" y="188" class="label blue">KV B</text>
+      <rect y="228" width="252" height="63" rx="8" fill="#d7f3ea"/>
+      <text x="126" y="267" class="num teal">S_AB</text>
+    </g>
+    <g transform="translate(474 0)">
+      <text x="127" y="128" class="label">已读 ABC</text>
+      <rect x="0" y="150" width="60" height="61" rx="6" fill="#dfedff"/>
+      <text x="30" y="188" class="label blue">KV A</text>
+      <rect x="64" y="150" width="60" height="61" rx="6" fill="#dfedff"/>
+      <text x="94" y="188" class="label blue">KV B</text>
+      <rect x="128" y="150" width="60" height="61" rx="6" fill="#b2d1fe"/>
+      <text x="158" y="188" class="label blue">KV C</text>
+      <rect y="228" width="252" height="63" rx="8" fill="#d7f3ea"/>
+      <text x="126" y="267" class="num teal">S_ABC</text>
+    </g>
+    <g transform="translate(776 0)">
+      <text x="127" y="128" class="label">已读 ABCD</text>
+      <rect x="0" y="150" width="60" height="61" rx="6" fill="#dfedff"/>
+      <text x="30" y="188" class="label blue">KV A</text>
+      <rect x="64" y="150" width="60" height="61" rx="6" fill="#dfedff"/>
+      <text x="94" y="188" class="label blue">KV B</text>
+      <rect x="128" y="150" width="60" height="61" rx="6" fill="#dfedff"/>
+      <text x="158" y="188" class="label blue">KV C</text>
+      <rect x="192" y="150" width="60" height="61" rx="6" fill="#b2d1fe"/>
+      <text x="222" y="188" class="label blue">KV D</text>
+      <rect y="228" width="252" height="63" rx="8" fill="#d7f3ea"/>
+      <text x="126" y="267" class="num teal">S_ABCD</text>
+    </g>
+  </g>
+  <g fill="none" stroke="#60768b" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M437 181h24l-7 -7m7 7l-7 7 M739 181h24l-7 -7m7 7l-7 7"/>
+    <path d="M437 259h24l-7 -7m7 7l-7 7 M739 259h24l-7 -7m7 7l-7 7"/>
+  </g>
+  <rect x="32" y="307" width="1016" height="43" rx="7" fill="#f0f4f8"/>
+  <text x="51" y="335" class="label">若另一条请求是 ABXY，复用前缀 AB 需要 KV A、KV B，以及这个位置的状态 S_AB。</text>
+</svg>
