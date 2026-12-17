@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="310" viewBox="0 0 1080 310" role="img" aria-labelledby="title desc">
+  <title id="title">SGLang 的 32K 请求在两种检查点级别下的快照位置</title>
+  <desc id="desc">32K 的提示词按 8K 分成四段。Level 2 只在 32K 留下一份快照。Level 3 在 8K、16K、24K、32K 各留一份。</desc>
+  <style>text { font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif; }</style>
+  <rect x="1" y="1" width="1078" height="308" rx="15" fill="#F7FAFD" stroke="#D4E0E9" stroke-width="2"/>
+  <text x="29" y="43" text-anchor="start" font-size="21" font-weight="700" fill="#435E71">已处理 token 数</text>
+  <text x="1002" y="43" text-anchor="middle" font-size="20" font-weight="700" fill="#435E71">快照数</text>
+  <line x1="244" y1="60" x2="244" y2="226" stroke="#D4E0E9" stroke-width="1.6"/>
+  <text x="244" y="43" text-anchor="middle" font-size="22" font-weight="700" fill="#435E71">0</text>
+  <line x1="413" y1="60" x2="413" y2="226" stroke="#D4E0E9" stroke-width="1.6"/>
+  <text x="413" y="43" text-anchor="middle" font-size="22" font-weight="700" fill="#435E71">8K</text>
+  <line x1="582" y1="60" x2="582" y2="226" stroke="#D4E0E9" stroke-width="1.6"/>
+  <text x="582" y="43" text-anchor="middle" font-size="22" font-weight="700" fill="#435E71">16K</text>
+  <line x1="751" y1="60" x2="751" y2="226" stroke="#D4E0E9" stroke-width="1.6"/>
+  <text x="751" y="43" text-anchor="middle" font-size="22" font-weight="700" fill="#435E71">24K</text>
+  <line x1="920" y1="60" x2="920" y2="226" stroke="#D4E0E9" stroke-width="1.6"/>
+  <text x="920" y="43" text-anchor="middle" font-size="22" font-weight="700" fill="#435E71">32K</text>
+  <text x="29" y="102" text-anchor="start" font-size="25" font-weight="700" fill="#195EB1">Level 2</text>
+  <line x1="244" y1="95" x2="920" y2="95" stroke="#A7BACA" stroke-width="3"/>
+  <circle cx="413" cy="95" r="12" fill="#FFFFFF" stroke="#8498A9" stroke-width="3"/>
+  <circle cx="582" cy="95" r="12" fill="#FFFFFF" stroke="#8498A9" stroke-width="3"/>
+  <circle cx="751" cy="95" r="12" fill="#FFFFFF" stroke="#8498A9" stroke-width="3"/>
+  <circle cx="920" cy="95" r="12" fill="#195EB1" stroke="#FFFFFF" stroke-width="3"/>
+  <text x="920" y="134" text-anchor="middle" font-size="20" font-weight="700" fill="#195EB1">S_32K</text>
+  <text x="1002" y="103" text-anchor="middle" font-size="26" font-weight="700" fill="#195EB1">1 份</text>
+  <text x="29" y="196" text-anchor="start" font-size="25" font-weight="700" fill="#007668">Level 3</text>
+  <line x1="244" y1="189" x2="920" y2="189" stroke="#A7BACA" stroke-width="3"/>
+  <circle cx="413" cy="189" r="12" fill="#007668" stroke="#FFFFFF" stroke-width="3"/>
+  <text x="413" y="228" text-anchor="middle" font-size="20" font-weight="700" fill="#007668">S_8K</text>
+  <circle cx="582" cy="189" r="12" fill="#007668" stroke="#FFFFFF" stroke-width="3"/>
+  <text x="582" y="228" text-anchor="middle" font-size="20" font-weight="700" fill="#007668">S_16K</text>
+  <circle cx="751" cy="189" r="12" fill="#007668" stroke="#FFFFFF" stroke-width="3"/>
+  <text x="751" y="228" text-anchor="middle" font-size="20" font-weight="700" fill="#007668">S_24K</text>
+  <circle cx="920" cy="189" r="12" fill="#007668" stroke="#FFFFFF" stroke-width="3"/>
+  <text x="920" y="228" text-anchor="middle" font-size="20" font-weight="700" fill="#007668">S_32K</text>
+  <text x="1002" y="197" text-anchor="middle" font-size="26" font-weight="700" fill="#007668">4 份</text>
+  <line x1="29" y1="249" x2="1051" y2="249" stroke="#D4E0E9" stroke-width="1.5"/>
+  <circle cx="44" cy="279" r="9" fill="#FFFFFF" stroke="#8498A9" stroke-width="2.7"/>
+  <text x="66" y="286" text-anchor="start" font-size="20" font-weight="400" fill="#435E71">只完成分段计算</text>
+  <circle cx="295" cy="279" r="10" fill="#007668" stroke="#FFFFFF" stroke-width="1.5"/>
+  <text x="316" y="286" text-anchor="start" font-size="20" font-weight="400" fill="#435E71">保留快照</text>
+  <text x="1048" y="286" text-anchor="end" font-size="20" font-weight="700" fill="#435E71">chunked-prefill-size = 8K</text>
+</svg>

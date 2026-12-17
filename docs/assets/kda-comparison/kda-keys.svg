@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="266" viewBox="0 0 1080 266" role="img" aria-labelledby="title desc">
+  <title id="title">TP8 下 KDA 物理 Key 的拆分</title>
+  <desc id="desc">每个 TP 分片内，vLLM-Ascend 的 69 层分为三组，每组 23 层。SGLang 将 69 层按循环矩阵和卷积历史拆成两个 Key。</desc>
+  <style>text { font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif; }</style>
+  <rect x="1" y="1" width="1078" height="264" rx="15" fill="#F7FAFD" stroke="#D4E0E9" stroke-width="2"/>
+  <text x="30" y="39" text-anchor="start" font-size="23" font-weight="700" fill="#183346">单个 TP 分片</text>
+  <text x="242" y="39" text-anchor="start" font-size="20" font-weight="400" fill="#435E71">一份状态分片的有效数据量约 53.57 MiB</text>
+  <text x="1048" y="39" text-anchor="end" font-size="20" font-weight="700" fill="#435E71">合计 TP8</text>
+  <line x1="30" y1="57" x2="1050" y2="57" stroke="#D4E0E9" stroke-width="1.5"/>
+  <text x="30" y="104" text-anchor="start" font-size="23" font-weight="700" fill="#195EB1">vLLM-Ascend</text>
+  <text x="30" y="136" text-anchor="start" font-size="19" font-weight="400" fill="#435E71">按层分组</text>
+  <rect x="242" y="77" width="210" height="68" rx="6" fill="#DDEBFC" stroke="#DDEBFC" stroke-width="0"/>
+  <text x="347" y="105" text-anchor="middle" font-size="22" font-weight="700" fill="#195EB1">23 层</text>
+  <text x="347" y="132" text-anchor="middle" font-size="19" font-weight="400" fill="#195EB1">17.856 MiB</text>
+  <rect x="460" y="77" width="210" height="68" rx="6" fill="#DDEBFC" stroke="#DDEBFC" stroke-width="0"/>
+  <text x="565" y="105" text-anchor="middle" font-size="22" font-weight="700" fill="#195EB1">23 层</text>
+  <text x="565" y="132" text-anchor="middle" font-size="19" font-weight="400" fill="#195EB1">17.856 MiB</text>
+  <rect x="678" y="77" width="210" height="68" rx="6" fill="#DDEBFC" stroke="#DDEBFC" stroke-width="0"/>
+  <text x="783" y="105" text-anchor="middle" font-size="22" font-weight="700" fill="#195EB1">23 层</text>
+  <text x="783" y="132" text-anchor="middle" font-size="19" font-weight="400" fill="#195EB1">17.856 MiB</text>
+  <text x="1048" y="119" text-anchor="end" font-size="25" font-weight="700" fill="#195EB1">3 × 8 = 24</text>
+  <text x="30" y="199" text-anchor="start" font-size="23" font-weight="700" fill="#007668">SGLang</text>
+  <text x="30" y="231" text-anchor="start" font-size="19" font-weight="400" fill="#435E71">按张量类型</text>
+  <rect x="242" y="172" width="624" height="42" rx="6" fill="#ACE1D5" stroke="#ACE1D5" stroke-width="0"/>
+  <rect x="868" y="172" width="20" height="42" rx="3" fill="#007668" stroke="#007668" stroke-width="0"/>
+  <text x="554" y="200" text-anchor="middle" font-size="21" font-weight="700" fill="#064D43">循环矩阵  ·  51.750 MiB</text>
+  <text x="1048" y="201" text-anchor="end" font-size="25" font-weight="700" fill="#007668">2 × 8 = 16</text>
+  <line x1="878" y1="216" x2="878" y2="238" stroke="#007668" stroke-width="2"/>
+  <line x1="878" y1="238" x2="857" y2="238" stroke="#007668" stroke-width="2"/>
+  <text x="846" y="245" text-anchor="end" font-size="19" font-weight="700" fill="#007668">卷积历史  ·  1.819 MiB</text>
+</svg>

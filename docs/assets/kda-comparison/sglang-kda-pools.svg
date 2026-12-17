@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="494" viewBox="0 0 1080 494" role="img" aria-labelledby="title desc">
+  <title id="title">SGLang 的两类缓存池与分层存储</title>
+  <desc id="desc">Kimi-K3 的 MLA 和 KDA 使用独立缓存池。统一前缀树关联同一前缀的两类数据，HiCache 管理设备、主机和池化后端之间的传输。</desc>
+  <style>text { font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif; }</style>
+  <rect x="1" y="1" width="1078" height="492" rx="15" fill="#F7FAFD" stroke="#D4E0E9" stroke-width="2"/>
+  <text x="540" y="46" text-anchor="middle" font-size="30" font-weight="700" fill="#183346">Kimi-K3</text>
+  <line x1="540" y1="60" x2="540" y2="76" stroke="#8498A9" stroke-width="2.8"/>
+  <line x1="278" y1="76" x2="802" y2="76" stroke="#8498A9" stroke-width="2.8"/>
+  <line x1="278" y1="76" x2="278" y2="99" stroke="#8498A9" stroke-width="2.8"/>
+  <line x1="278" y1="99" x2="270" y2="89" stroke="#8498A9" stroke-width="2.8"/>
+  <line x1="278" y1="99" x2="286" y2="89" stroke="#8498A9" stroke-width="2.8"/>
+  <rect x="35" y="104" width="486" height="129" rx="12" fill="#E1EEFD" stroke="#E1EEFD" stroke-width="0"/>
+  <text x="278" y="140" text-anchor="middle" font-size="26" font-weight="700" fill="#195EB1">24 层 MLA</text>
+  <text x="278" y="178" text-anchor="middle" font-size="26" font-weight="700" fill="#195EB1">KV Cache Pool</text>
+  <text x="278" y="213" text-anchor="middle" font-size="21" font-weight="400" fill="#435E71">按 token 追加历史 KV</text>
+  <line x1="278" y1="233" x2="278" y2="266" stroke="#8498A9" stroke-width="2.8"/>
+  <line x1="278" y1="266" x2="270" y2="256" stroke="#8498A9" stroke-width="2.8"/>
+  <line x1="278" y1="266" x2="286" y2="256" stroke="#8498A9" stroke-width="2.8"/>
+  <line x1="802" y1="76" x2="802" y2="99" stroke="#8498A9" stroke-width="2.8"/>
+  <line x1="802" y1="99" x2="794" y2="89" stroke="#8498A9" stroke-width="2.8"/>
+  <line x1="802" y1="99" x2="810" y2="89" stroke="#8498A9" stroke-width="2.8"/>
+  <rect x="559" y="104" width="486" height="129" rx="12" fill="#DDF4EE" stroke="#DDF4EE" stroke-width="0"/>
+  <text x="802" y="140" text-anchor="middle" font-size="26" font-weight="700" fill="#007668">69 层 KDA</text>
+  <text x="802" y="178" text-anchor="middle" font-size="26" font-weight="700" fill="#007668">Mamba Pool</text>
+  <text x="802" y="213" text-anchor="middle" font-size="21" font-weight="400" fill="#435E71">更新循环矩阵与卷积历史</text>
+  <line x1="802" y1="233" x2="802" y2="266" stroke="#8498A9" stroke-width="2.8"/>
+  <line x1="802" y1="266" x2="794" y2="256" stroke="#8498A9" stroke-width="2.8"/>
+  <line x1="802" y1="266" x2="810" y2="256" stroke="#8498A9" stroke-width="2.8"/>
+  <rect x="35" y="270" width="1010" height="68" rx="10" fill="#183346" stroke="#183346" stroke-width="0"/>
+  <text x="540" y="313" text-anchor="middle" font-size="24" font-weight="700" fill="#FFFFFF">UnifiedRadixCache    ·    按同一前缀关联 MLA KV 和 KDA State</text>
+  <text x="540" y="376" text-anchor="middle" font-size="21" font-weight="700" fill="#435E71">HiCache 分层存储</text>
+  <rect x="35" y="398" width="300" height="68" rx="9" fill="#FFFFFF" stroke="#D4E0E9" stroke-width="2"/>
+  <text x="185" y="441" text-anchor="middle" font-size="24" font-weight="700" fill="#195EB1">L1   设备显存</text>
+  <rect x="390" y="398" width="300" height="68" rx="9" fill="#FFFFFF" stroke="#D4E0E9" stroke-width="2"/>
+  <text x="540" y="441" text-anchor="middle" font-size="24" font-weight="700" fill="#183346">L2   主机内存</text>
+  <rect x="745" y="398" width="300" height="68" rx="9" fill="#FFFFFF" stroke="#D4E0E9" stroke-width="2"/>
+  <text x="895" y="441" text-anchor="middle" font-size="24" font-weight="700" fill="#007668">L3   池化后端</text>
+  <line x1="342" y1="424" x2="383" y2="424" stroke="#8498A9" stroke-width="2.8"/>
+  <line x1="383" y1="424" x2="373" y2="416" stroke="#8498A9" stroke-width="2.8"/>
+  <line x1="383" y1="424" x2="373" y2="432" stroke="#8498A9" stroke-width="2.8"/>
+  <line x1="383" y1="440" x2="342" y2="440" stroke="#8498A9" stroke-width="2.8"/>
+  <line x1="342" y1="440" x2="352" y2="433" stroke="#8498A9" stroke-width="2.8"/>
+  <line x1="342" y1="440" x2="352" y2="447" stroke="#8498A9" stroke-width="2.8"/>
+  <line x1="697" y1="424" x2="738" y2="424" stroke="#8498A9" stroke-width="2.8"/>
+  <line x1="738" y1="424" x2="728" y2="416" stroke="#8498A9" stroke-width="2.8"/>
+  <line x1="738" y1="424" x2="728" y2="432" stroke="#8498A9" stroke-width="2.8"/>
+  <line x1="738" y1="440" x2="697" y2="440" stroke="#8498A9" stroke-width="2.8"/>
+  <line x1="697" y1="440" x2="707" y2="433" stroke="#8498A9" stroke-width="2.8"/>
+  <line x1="697" y1="440" x2="707" y2="447" stroke="#8498A9" stroke-width="2.8"/>
+</svg>
