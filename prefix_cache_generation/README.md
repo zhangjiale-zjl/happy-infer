@@ -5,7 +5,7 @@
 ## 文件
 
 - `prefix_cache_generation.py`：数据集生成脚本。
-- `推理Agent场景Benchmark数据集说明.md`：复用间隔和 benchmark 场景说明。
+- [推理三级池化 Benchmark 复用间隔说明](../docs/kvcache/推理三级池化%20Benchmark%20复用间隔说明.md)：复用间隔和 benchmark 场景说明。
 
 ## 依赖
 
